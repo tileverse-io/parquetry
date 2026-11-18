@@ -109,6 +109,28 @@ class ColumnPathTest {
             assertThat(ColumnPath.of("geometry").name()).isEqualTo("geometry");
         }
 
+        @Test
+        void isAtOrBelowItself() {
+            assertThat(path.isAtOrBelow(ColumnPath.of("bbox", "xmin"))).isTrue();
+        }
+
+        @Test
+        void isAtOrBelowItsAncestor() {
+            assertThat(path.isAtOrBelow(ColumnPath.of("bbox"))).isTrue();
+        }
+
+        @Test
+        void notBelowNamePrefix() {
+            assertThat(ColumnPath.of("bbox2", "xmin").isAtOrBelow(ColumnPath.of("bbox")))
+                    .isFalse();
+            assertThat(path.isAtOrBelow(ColumnPath.of("bbox", "xm"))).isFalse();
+        }
+
+        @Test
+        void notBelowItsDescendant() {
+            assertThat(ColumnPath.of("bbox").isAtOrBelow(path)).isFalse();
+        }
+
         private static Throwable catchThrowable(Runnable runnable) {
             try {
                 runnable.run();

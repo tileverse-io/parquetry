@@ -26,7 +26,7 @@ The diagram shows the read pipeline and the writer of one file. `ParquetFileRead
 
 [![Components of parquetry-catalog](../assets/images/structurizr/structurizr-CatalogComponents.svg)](../assets/images/structurizr/structurizr-CatalogComponents.svg)
 
-A `DatasetCatalog` gives access to datasets by name. `FilesetCatalog` is the catalog over a listing of files: it builds one dataset merging the files, or one dataset per file. It reads the footers of the files on virtual threads, and parses Hive partition directories such as `year=2024/`. A `FilesetDataset` prunes its files before a query, then reads the surviving files several at a time. It reads a file through a `ParquetSource`, over the reader of `parquetry-core`. The Iceberg and STAC modules provide their own catalogs and datasets behind the same two interfaces. [Multi-file datasets](../guides/datasets.md) shows how to use them.
+A `DatasetCatalog` gives access to datasets by name. `FilesetCatalog` is the catalog over a listing of files: it merges the files into one dataset, or builds one dataset per file or per Hive partition. It reads the footers of the files on virtual threads, and parses Hive partition directories such as `year=2024/`. A `FilesetDataset` prunes its files before a query, then reads the surviving files several at a time. It reads a file through a `ParquetSource`, over the reader of `parquetry-core`. The Iceberg and STAC modules provide their own catalogs and datasets behind the same two interfaces. [Multi-file datasets](../guides/datasets.md) shows how to use them.
 
 ## Components of parquetry-geotools
 

@@ -139,6 +139,123 @@ class OutputBatchesTest {
         assertThat(baseClosed).isTrue();
     }
 
+    @Test
+    void producesGroupPassThrough() {
+        DefaultParquetRecordBatch base = structBatch();
+        Projection.Of of = withConstant(new Projection.Column.Physical(ColumnPath.of("s"), ColumnPath.of("s")));
+
+        ParquetRecordBatch produced =
+                OutputBatches.produce(base, of, OutputBatches.producedSchema(base.projectedSchema(), of));
+
+        SchemaNode.Group structNode = (SchemaNode.Group) topLevel(produced, 0);
+        assertThat(structNode.name()).isEqualTo("s");
+        assertThat(structNode.children()).extracting(SchemaNode::name).containsExactly("a", "b");
+        assertThat(topLevel(produced, 1).name()).isEqualTo("k");
+        assertThat(produced.columns().get(ColumnPath.of("s")))
+                .isSameAs(base.columns().get(ColumnPath.of("s")));
+        assertThat(produced.columns())
+                .containsKeys(ColumnPath.of("s", "a"), ColumnPath.of("s", "b"), ColumnPath.of("k"));
+        assertThat(produced.materialize(1).readStruct(ColumnPath.of("s")).getInt(ColumnPath.of("b")))
+                .isEqualTo(20);
+    }
+
+    @Test
+    void producesNestedLeafPassThrough() {
+        DefaultParquetRecordBatch base = structBatch();
+        Projection.Of of =
+                withConstant(new Projection.Column.Physical(ColumnPath.of("s", "b"), ColumnPath.of("s", "b")));
+
+        ParquetSchema producedSchema = OutputBatches.producedSchema(base.projectedSchema(), of);
+        ParquetRecordBatch produced = OutputBatches.produce(base, of, producedSchema);
+
+        SchemaNode.Group structNode =
+                (SchemaNode.Group) producedSchema.root().children().get(0);
+        assertThat(structNode.name()).isEqualTo("s");
+        assertThat(structNode.children()).extracting(SchemaNode::name).containsExactly("b");
+        assertThat(producedSchema.leafColumns()).containsExactly(ColumnPath.of("s", "b"), ColumnPath.of("k"));
+        assertThat(produced.columns())
+                .containsOnlyKeys(ColumnPath.of("s"), ColumnPath.of("s", "b"), ColumnPath.of("k"));
+        assertThat(produced.materialize(1).readStruct(ColumnPath.of("s")).getInt(ColumnPath.of("b")))
+                .isEqualTo(20);
+    }
+
+    @Test
+    void selectKeepsGroupColumn() {
+        DefaultParquetRecordBatch base = structBatch();
+
+        ParquetRecordBatch selected = OutputBatches.select(base, List.of(ColumnPath.of("s")));
+
+        SchemaNode.Group structNode = (SchemaNode.Group) topLevel(selected, 0);
+        assertThat(structNode.children()).extracting(SchemaNode::name).containsExactly("a", "b");
+        assertThat(selected.projectedSchema().root().children()).hasSize(1);
+        assertThat(selected.columns().get(ColumnPath.of("s")))
+                .isSameAs(base.columns().get(ColumnPath.of("s")));
+        assertThat(selected.columns())
+                .containsOnlyKeys(ColumnPath.of("s"), ColumnPath.of("s", "a"), ColumnPath.of("s", "b"));
+    }
+
+    @Test
+    void rejectsConstantNamedAsGroup() {
+        DefaultParquetRecordBatch base = structBatch();
+        SequencedSet<Projection.Column> columns = new LinkedHashSet<>(List.of(
+                new Projection.Column.Constant(ColumnPath.of("s"), new Value.IntVal(7)),
+                new Projection.Column.Physical(ColumnPath.of("s", "a"), ColumnPath.of("s", "a"))));
+        Projection.Of of = (Projection.Of) Projection.of(columns);
+        ParquetSchema sourceSchema = base.projectedSchema();
+
+        assertThatThrownBy(() -> OutputBatches.producedSchema(sourceSchema, of))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("duplicate output column name");
+    }
+
+    @Test
+    void rejectsUndecodedPassThrough() {
+        DefaultParquetRecordBatch structs = structBatch();
+        Projection.Of of = withConstant(new Projection.Column.Physical(ColumnPath.of("s"), ColumnPath.of("s")));
+        ParquetSchema producedSchema = OutputBatches.producedSchema(structs.projectedSchema(), of);
+        DefaultParquetRecordBatch withoutStruct = sourceBatch();
+
+        assertThatThrownBy(() -> OutputBatches.produce(withoutStruct, of, producedSchema))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("not decoded: s");
+    }
+
+    private static Projection.Of withConstant(Projection.Column passThrough) {
+        SequencedSet<Projection.Column> columns = new LinkedHashSet<>(
+                List.of(passThrough, new Projection.Column.Constant(ColumnPath.of("k"), new Value.IntVal(7))));
+        return (Projection.Of) Projection.of(columns);
+    }
+
+    private static SchemaNode topLevel(ParquetRecordBatch batch, int index) {
+        return batch.projectedSchema().root().children().get(index);
+    }
+
+    /** A batch of {@code id} and the struct {@code s {a, b}}, assembled the way a nested read presents it. */
+    private static DefaultParquetRecordBatch structBatch() {
+        SchemaNode.Primitive idLeaf = new SchemaNode.Primitive(
+                "id", Repetition.REQUIRED, PrimitiveKind.INT32, OptionalInt.empty(), Optional.empty(), 1);
+        SchemaNode.Primitive aLeaf = new SchemaNode.Primitive(
+                "a", Repetition.OPTIONAL, PrimitiveKind.INT32, OptionalInt.empty(), Optional.empty(), 3);
+        SchemaNode.Primitive bLeaf = new SchemaNode.Primitive(
+                "b", Repetition.OPTIONAL, PrimitiveKind.INT32, OptionalInt.empty(), Optional.empty(), 4);
+        SchemaNode.Group struct =
+                new SchemaNode.Group("s", Repetition.OPTIONAL, List.of(aLeaf, bLeaf), Optional.empty(), 2);
+        SchemaNode.Group root =
+                new SchemaNode.Group("schema", Repetition.REQUIRED, List.of(idLeaf, struct), Optional.empty(), 0);
+
+        IntVector a = IntVector.materialized(new int[] {1, 2}, Validity.allValid(2));
+        IntVector b = IntVector.materialized(new int[] {10, 20}, Validity.allValid(2));
+        Map<ColumnPath, ColumnVector> children = new LinkedHashMap<>();
+        children.put(ColumnPath.of("a"), a);
+        children.put(ColumnPath.of("b"), b);
+        Map<ColumnPath, ColumnVector> columns = new LinkedHashMap<>();
+        columns.put(ColumnPath.of("id"), IntVector.materialized(new int[] {1, 2}, Validity.allValid(2)));
+        columns.put(ColumnPath.of("s"), new StructVector(children, Validity.allValid(2), 2));
+        columns.put(ColumnPath.of("s", "a"), a);
+        columns.put(ColumnPath.of("s", "b"), b);
+        return DefaultParquetRecordBatch.ofHeap(new ParquetSchema(root), columns, 2);
+    }
+
     private static DefaultParquetRecordBatch sourceBatch() {
         SchemaNode.Primitive idLeaf = new SchemaNode.Primitive(
                 "id", Repetition.OPTIONAL, PrimitiveKind.INT32, OptionalInt.empty(), Optional.empty(), 1);

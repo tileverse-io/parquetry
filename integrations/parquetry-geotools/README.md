@@ -54,17 +54,88 @@ SimpleFeatureSource roads = store.getFeatureSource(store.getTypeNames()[0]);
 
 A directory (or glob) URI resolves through the `layer-grouping` parameter:
 
-- `merged` (default) - every matched file, recursively, including a
-  Hive-partitioned tree, is one dataset and one layer; all files must share a
-  schema by equality.
+- `merged` (default) - the matched files, at any depth, form one layer. A
+  Hive-partitioned tree is one layer too. The files must share a schema by
+  equality.
 - `file` - each top-level `.parquet` file in the directory is its own layer,
   named by its file name without the extension. Files need not share a schema
   (e.g. a directory of Natural Earth themes, one file per theme). The listing
-  never recurses and drops any glob in the URI; a Hive-partitioned tree has no
-  top-level files and fails with "no files found" - serve it with
-  `layer-grouping=merged`.
+  never recurses and drops any glob in the URI. A Hive-partitioned tree has no
+  top-level files and fails with "no files found".
+- `partition` - each Hive partition is its own layer. The files of a
+  partition must share a schema by equality.
 
-A single-file URI is always exactly one layer; `layer-grouping` has no effect on it.
+In `partition` mode, the `partition-depth` parameter sets how many partition
+levels to split on:
+
+- absent - all levels. In an Overture Maps release,
+  `theme=buildings/type=building/` is the layer
+  `theme_buildings_type_building`.
+- `N` - the first `N` levels. With `partition-depth=1`, `theme=buildings/`
+  is the layer `theme_buildings`, and the files of its `type=` folders merge
+  into it.
+- `0` - no level. The partitioned files below the same folder form one layer,
+  named after that folder.
+
+The `merged` and `file` groupings ignore a valid `partition-depth`. A
+negative or non-numeric value is rejected in each grouping.
+
+Layer names follow the GeoTools community GeoParquet store:
+
+- Partition layers are named after their `key=value` folders.
+- The layer at depth 0 is named after the last folder above the first
+  `key=value` folder.
+- Plain files are named after their file name without `.parquet`. File names
+  are never partitions: `a=1.parquet` is the layer `a_1`.
+
+The name is then turned into a valid XML name:
+
+- Characters other than letters, digits, `_`, `.` and `-` become `_`.
+- Runs of `_` and `-` collapse into one `_`.
+- A name that does not start with a letter or `_` gets a leading `_`.
+- A trailing `_` is dropped, unless it is the whole name.
+- An empty name becomes `_`.
+
+Folder names are taken as written in the storage, not URL-decoded. The
+escaping of the store URI is not part of a name: with `partition-depth=0`,
+the folder `my data`, written `my%20data` in the URI, gives the layer
+`my_data`.
+
+| Case | Path | Layer name |
+|---|---|---|
+| all levels | `theme=buildings/type=building/` | `theme_buildings_type_building` |
+| depth 1 | `theme=buildings/` | `theme_buildings` |
+| depth 0 under `.../2025-03-19.0/` | all partitioned files | `_2025_03_19.0` |
+| hyphen in a value | `region=us-west-2/` | `region_us_west_2` |
+| numeric values | `year=2023/month=01/` | `year_2023_month_01` |
+| plain file | `ne_110m-admin_0.parquet` | `ne_110m_admin_0` |
+| plain file in a folder | `roads/part-0.parquet` | `part_0` |
+
+A plain file in a partitioned tree, outside any `key=value` folder, is its own
+layer.
+
+The Hive keys of a layer are columns of its features. A `key=value` folder
+above the store URI counts too: its key is a column in all three groupings,
+and part of the layer name in `partition` mode. A filter on a key below the
+grouping depth skips the files whose folder value cannot match.
+
+In `partition` mode the URI can name:
+
+- a single file: one layer, opened without a listing, named by the rule above.
+- a directory: its `.parquet` files at any depth.
+- a glob with `*` and `**`, such as
+  `s3://bucket/release/theme=*/**/*.parquet`. The listing starts at the last
+  `/` before the first `*`. The rest of the path is the pattern, used as
+  given: `**/*` matches all files, not only `.parquet` files.
+
+In `partition` mode, the other glob characters (`?`, `[`, `]`, `{`, `}`) are
+rejected in the path. A query string is ignored on the single-file URI
+of a remote store, and rejected on a directory or glob URI.
+
+The store lists the layers once, when it opens. Files added later appear when
+the store is reopened.
+
+A single-file URI is always one layer.
 
 ## Cloud storage
 

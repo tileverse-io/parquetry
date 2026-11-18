@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.OptionalInt;
 import java.util.Properties;
 
 import org.geotools.api.data.DataStore;
@@ -55,13 +56,31 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
             "layer-grouping",
             String.class,
             "Layer grouping for a directory URI: 'merged' reads all files as one layer (files must share a schema);"
-                    + " 'file' publishes each top-level .parquet file as its own layer. Absent means 'merged'.",
+                    + " 'file' publishes each top-level .parquet file as its own layer;"
+                    + " 'partition' publishes one layer per Hive partition (see 'partition-depth'). Absent means 'merged'.",
             false,
             null,
             // GeoServer's store edit page (ParamInfo) sorts the options list in place; it must be sortable
-            Map.of(Parameter.OPTIONS, Arrays.asList("merged", "file")));
+            Map.of(Parameter.OPTIONS, Arrays.asList("merged", "file", "partition")));
+    public static final Param PARTITION_DEPTH = new Param(
+            "partition-depth",
+            Integer.class,
+            "Hive partition levels used to group files into layers when layer-grouping is 'partition'."
+                    + " Absent groups by all levels; 0 puts the partitioned files below the same folder in one layer,"
+                    + " named after that folder",
+            false);
 
     private static final String PARQUET_EXTENSION = ".parquet";
+
+    private static final String RECURSIVE_PARQUET_PATTERN = "**/*.parquet";
+
+    private static final String TOP_LEVEL_PARQUET_PATTERN = "*.parquet";
+
+    private static final String BRACKETS = "[]";
+
+    private static final String BRACES = "{}";
+
+    private static final String UNSUPPORTED_GLOB_CHARACTERS = "?[]{}";
 
     // Deliberately "Parquet", not "GeoParquet": the store reads any Parquet file (geo is first class but optional),
     // and GeoServer resolves a saved store's factory by display name, where the deprecated DuckDB-based geoparquet
@@ -79,7 +98,7 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
 
     @Override
     public Param[] getParametersInfo() {
-        return StorageParams.withStorageParams(GEOPARQUET_URI, NAMESPACE, FID, LAYER_GROUPING);
+        return StorageParams.withStorageParams(GEOPARQUET_URI, NAMESPACE, FID, LAYER_GROUPING, PARTITION_DEPTH);
     }
 
     @Override
@@ -98,14 +117,14 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
 
     @Override
     public DataStore createDataStore(Map<String, ?> params) throws IOException {
-        String uriText = (String) GEOPARQUET_URI.lookUp(params);
-        URI datasetUri = URI.create(uriText);
+        LayerGrouping layers = LayerGrouping.parse((String) LAYER_GROUPING.lookUp(params));
+        URI datasetUri = parseDatasetUri((String) GEOPARQUET_URI.lookUp(params), layers);
+        OptionalInt partitionDepth = partitionDepth(params);
         String namespace = (String) NAMESPACE.lookUp(params);
         String fidColumn = (String) FID.lookUp(params);
-        LayerGrouping layers = LayerGrouping.parse((String) LAYER_GROUPING.lookUp(params));
 
         Properties storageProps = StorageParams.toProperties(params);
-        DatasetCatalog catalog = openCatalog(datasetUri, layers, storageProps);
+        DatasetCatalog catalog = openCatalog(datasetUri, layers, partitionDepth, storageProps);
 
         GeoParquetDataStore store = new GeoParquetDataStore(catalog);
         if (namespace != null) {
@@ -122,10 +141,14 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
         throw new UnsupportedOperationException("GeoParquet is read-only");
     }
 
-    /** How a directory URI maps to layers: one merged dataset over all files, or one dataset per top-level file. */
+    /**
+     * How a directory URI maps to layers: one merged dataset over all files, one dataset per top-level file, or one
+     * dataset per Hive partition.
+     */
     enum LayerGrouping {
         MERGED,
-        FILE;
+        FILE,
+        PARTITION;
 
         /** Parses the {@code layer-grouping} parameter value; absent or blank means {@link #MERGED}. */
         static LayerGrouping parse(String value) throws IOException {
@@ -135,9 +158,102 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
             return switch (value.trim().toLowerCase(Locale.ROOT)) {
                 case "merged" -> MERGED;
                 case "file" -> FILE;
+                case "partition" -> PARTITION;
                 default ->
-                    throw new IOException("unsupported layer-grouping value '" + value + "': use 'merged' or 'file'");
+                    throw new IOException(
+                            "unsupported layer-grouping value '" + value + "': use 'merged', 'file' or 'partition'");
             };
+        }
+    }
+
+    /** Parses the store URI, with the pattern checks of {@code partition} mode when it applies. */
+    private static URI parseDatasetUri(String uriText, LayerGrouping layerGrouping) throws IOException {
+        if (layerGrouping == LayerGrouping.PARTITION) {
+            return parsePartitionUri(uriText);
+        }
+        return URI.create(uriText);
+    }
+
+    /**
+     * Parses a store URI of {@code partition} mode, where a pattern may use {@code *} and {@code **} only. Brackets and
+     * braces are illegal in a URI path, and they are looked for in the text before parsing. A {@code ?} starts the
+     * query of a URI. The query of a single-file URI is accepted here, brackets included, and ignored when a remote
+     * file opens. A query on a directory or glob URI is rejected, because it is read as a {@code ?} pattern.
+     *
+     * <p>The listing matches the decoded pattern of a glob URI. An escaped {@code ?}, bracket or brace in that pattern
+     * is rejected too, because the listing would read it as a pattern character.
+     */
+    static URI parsePartitionUri(String uriText) throws IOException {
+        if (hasBracketOrBraceInPattern(uriText)) {
+            throw unsupportedPartitionPattern(uriText);
+        }
+        URI uri = URI.create(uriText);
+        if (isSingleFileUri(uri)) {
+            return uri;
+        }
+        boolean hasQuery = uri.getRawQuery() != null;
+        if (hasQuery || containsAnyOf(listingPattern(uri), UNSUPPORTED_GLOB_CHARACTERS)) {
+            throw unsupportedPartitionPattern(uriText);
+        }
+        return uri;
+    }
+
+    // An IPv6 host literal such as http://[::1]/ is written in brackets: the check starts after the authority. A
+    // bracket is legal in the query and in the fragment of a URI. A brace is legal in no part of it.
+    private static boolean hasBracketOrBraceInPattern(String uriText) {
+        int pathStart = pathStart(uriText);
+        String path = uriText.substring(pathStart, pathEnd(uriText, pathStart));
+        String pathAndAfter = uriText.substring(pathStart);
+        return containsAnyOf(path, BRACKETS) || containsAnyOf(pathAndAfter, BRACES);
+    }
+
+    private static boolean containsAnyOf(String text, String characters) {
+        return text.chars().anyMatch(character -> characters.indexOf(character) >= 0);
+    }
+
+    private static int pathStart(String uriText) {
+        int authoritySeparator = uriText.indexOf("://");
+        if (authoritySeparator < 0) {
+            return 0;
+        }
+        int pathSlash = uriText.indexOf('/', authoritySeparator + "://".length());
+        return pathSlash < 0 ? uriText.length() : pathSlash;
+    }
+
+    /** The index of the query or the fragment of the URI, or its length when it has neither. */
+    private static int pathEnd(String uriText, int pathStart) {
+        for (int index = pathStart; index < uriText.length(); index++) {
+            char character = uriText.charAt(index);
+            if (character == '?' || character == '#') {
+                return index;
+            }
+        }
+        return uriText.length();
+    }
+
+    private static IOException unsupportedPartitionPattern(String uriText) {
+        return new IOException(
+                "unsupported pattern in '" + uriText + "': layer-grouping=partition accepts '*' and '**' only");
+    }
+
+    /** Reads the {@code partition-depth} parameter; absent means all partition levels. */
+    private static OptionalInt partitionDepth(Map<String, ?> params) throws IOException {
+        Integer depth = lookUpPartitionDepth(params);
+        if (depth == null) {
+            return OptionalInt.empty();
+        }
+        if (depth < 0) {
+            throw new IOException("partition-depth must not be negative: " + depth);
+        }
+        return OptionalInt.of(depth);
+    }
+
+    // The GeoTools parse failure does not name the parameter, and the store form shows only this message.
+    private static Integer lookUpPartitionDepth(Map<String, ?> params) throws IOException {
+        try {
+            return (Integer) PARTITION_DEPTH.lookUp(params);
+        } catch (IOException notAnInteger) {
+            throw new IOException("partition-depth must be an integer: " + notAnInteger.getMessage(), notAnInteger);
         }
     }
 
@@ -145,29 +261,41 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
      * Opens the catalog for the store's URI.
      *
      * <p>A single-file URI opens the object directly by key (a GET, with no directory listing), which lets a remote
-     * store work over HTTP and with a GET-only credential; it is one layer by definition and ignores the layer
-     * grouping. A directory or glob URI lists its container: {@code merged} resolves every matched file (recursively)
-     * into one dataset, {@code file} lists the top level only and publishes one dataset per file.
+     * store work over HTTP and with a GET-only credential. In {@code merged} and {@code file} modes it is one layer and
+     * ignores the layer grouping. A directory or glob URI lists its container: {@code merged} resolves the matched
+     * files into one dataset, {@code file} lists the top level only and publishes one dataset per file.
+     * {@code partition} publishes one dataset per Hive partition, for a single file as for a listing.
      */
-    private static DatasetCatalog openCatalog(URI datasetUri, LayerGrouping layerGrouping, Properties storageProps) {
-        CatalogOptions catalogOptions = CatalogOptions.defaults();
-
-        DatasetCatalog datasetCatalog;
+    private static DatasetCatalog openCatalog(
+            URI datasetUri, LayerGrouping layerGrouping, OptionalInt partitionDepth, Properties storageProps) {
+        if (layerGrouping == LayerGrouping.PARTITION) {
+            FileSource partitioned = partitionSource(datasetUri, storageProps);
+            return FilesetCatalog.openPerPartition(partitioned, partitionDepth);
+        }
         if (isSingleFileUri(datasetUri)) {
             FileSource object = FileSource.openObject(datasetUri, storageProps);
-            datasetCatalog = FilesetCatalog.open(object, catalogOptions);
-        } else if (layerGrouping == LayerGrouping.FILE) {
-            URI fileModeContainer = fileModeContainer(datasetUri);
-            String filePattern = "*.parquet";
-            FileSource topLevel = FileSource.open(fileModeContainer, filePattern, storageProps);
-            datasetCatalog = FilesetCatalog.openPerFile(topLevel);
-        } else { // layerGrouping is or defaults to LayerGrouping.MERGED
-            URI baseContainer = baseContainer(datasetUri);
-            String filePattern = filePattern(datasetUri);
-            FileSource merged = FileSource.open(baseContainer, filePattern, storageProps);
-            datasetCatalog = new MergedGroupingCatalog(FilesetCatalog.open(merged, catalogOptions));
+            return FilesetCatalog.open(object, CatalogOptions.defaults());
         }
-        return datasetCatalog;
+        if (layerGrouping == LayerGrouping.FILE) {
+            URI container = listingContainer(datasetUri);
+            FileSource topLevel = FileSource.open(container, TOP_LEVEL_PARQUET_PATTERN, storageProps);
+            return FilesetCatalog.openPerFile(topLevel);
+        }
+        FileSource merged = listingSource(datasetUri, storageProps);
+        return new MergedGroupingCatalog(FilesetCatalog.open(merged, CatalogOptions.defaults()));
+    }
+
+    private static FileSource partitionSource(URI datasetUri, Properties storageProps) {
+        if (isSingleFileUri(datasetUri)) {
+            return FileSource.openObject(datasetUri, storageProps);
+        }
+        return listingSource(datasetUri, storageProps);
+    }
+
+    private static FileSource listingSource(URI datasetUri, Properties storageProps) {
+        URI container = listingContainer(datasetUri);
+        String pattern = listingPattern(datasetUri);
+        return FileSource.open(container, pattern, storageProps);
     }
 
     /**
@@ -206,71 +334,69 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
     }
 
     /**
-     * A URI whose last path segment is a {@code .parquet} file name (a single file, or a {@code *.parquet} glob) roots
-     * the Storage at the parent directory. A directory URI roots there directly.
-     */
-    private static URI baseContainer(URI uri) {
-        String path = uri.getPath();
-        boolean isFile = path != null && path.toLowerCase().endsWith(PARQUET_EXTENSION);
-        if (!isFile) {
-            return uri;
-        }
-        return uri.resolve(".");
-    }
-
-    /**
-     * Returns the glob pattern to use when listing files under the base container.
-     *
-     * <p>A directory URI matches every {@code .parquet} at any depth (recursive, the Ant/DuckDB convention), letting a
-     * flat directory of part files and a Hive-partitioned tree both resolve as one dataset. The pattern is
-     * {@code **}{@code /*.parquet}: {@code *.parquet} alone would match only the top level (one segment), while the
-     * JDK-misleading {@code **}{@code /} requires at least one directory; {@code **}{@code /*.parquet} matches the
-     * top-level file and the nested one alike.
-     *
-     * <p>For a single-file URI, the file name is wrapped in brace-expansion syntax (e.g. {@code {example.parquet}}) to
-     * make the Storage backend's pattern parser treat it as a glob rather than as a directory prefix, which would cause
-     * it to look for a subdirectory named after the file.
-     */
-    private static String filePattern(URI uri) {
-        String path = uri.getPath();
-        boolean isFile = path != null && path.toLowerCase().endsWith(PARQUET_EXTENSION);
-        if (!isFile) {
-            return "**/*.parquet";
-        }
-        String fileName = path.substring(path.lastIndexOf('/') + 1);
-        return "{" + fileName + "}";
-    }
-
-    /**
      * Whether the URI names a single object to open directly, rather than a container to list. True when the path ends
      * in {@code .parquet} and holds no glob metacharacter - a plain file name like {@code .../place.parquet}. A glob
      * such as {@code .../*.parquet}, a recursive {@code .../}{@code **}{@code /*.parquet}, or a directory is listed
-     * instead.
+     * instead. A glob metacharacter counts as written in the URI: an escaped one, such as {@code %5B}, is part of the
+     * file name.
      */
     static boolean isSingleFileUri(URI uri) {
         String path = uri.getPath();
         if (path == null) {
             return false;
         }
-        return path.toLowerCase(Locale.ROOT).endsWith(PARQUET_EXTENSION) && !hasGlobCharacters(path);
+        return path.toLowerCase(Locale.ROOT).endsWith(PARQUET_EXTENSION) && !hasGlobCharacters(uri.getRawPath());
     }
 
     /**
-     * The container listed in {@code layer-grouping=file} mode: the directory itself for a directory URI, the parent
-     * directory for a glob URI. Any glob tail ({@code *.parquet}, {@code **}{@code /*.parquet}) is dropped: file mode
-     * always lists the top level, one dataset per file, and never recurses.
+     * The container to list for a directory or glob URI. A directory URI lists the directory itself, and a URI without
+     * a path is returned as is. A glob URI lists the path up to the last {@code /} before the first glob character. The
+     * container keeps the scheme and the authority of the URI as written, followed by that prefix of the raw path. A
+     * decoded space or {@code %} would not parse again as a URI.
      */
-    static URI fileModeContainer(URI uri) {
-        String path = uri.getPath();
-        if (path == null) {
+    static URI listingContainer(URI uri) {
+        String rawPath = uri.getRawPath();
+        if (rawPath == null) {
             return uri;
         }
-        int firstGlob = indexOfGlobCharacter(path);
+        int firstGlob = indexOfGlobCharacter(rawPath);
         if (firstGlob < 0) {
-            return baseContainer(uri);
+            return uri;
         }
-        String containerPath = path.substring(0, path.lastIndexOf('/', firstGlob) + 1);
-        return uri.resolve(containerPath);
+        String rawPrefix = rawPath.substring(0, containerLength(rawPath, firstGlob));
+        return URI.create(textBeforePath(uri, rawPath) + rawPrefix);
+    }
+
+    /**
+     * The pattern to list below {@link #listingContainer}. A directory URI, or a URI without a path, matches the
+     * {@code .parquet} files at any depth, the top level included. A glob URI keeps the part of its path after the
+     * container, used as given. The pattern is percent-decoded because the listing matches it against decoded file
+     * names.
+     */
+    static String listingPattern(URI uri) {
+        String path = uri.getPath();
+        if (path == null || !hasGlobCharacters(uri.getRawPath())) {
+            return RECURSIVE_PARQUET_PATTERN;
+        }
+        String containerPath = listingContainer(uri).getPath();
+        return path.substring(containerPath.length());
+    }
+
+    /** The text of {@code uri} before its raw path: the scheme and the authority, as written. */
+    private static String textBeforePath(URI uri, String rawPath) {
+        String text = uri.toString();
+        int pathEnd = text.length() - textAfterPath(uri).length();
+        return text.substring(0, pathEnd - rawPath.length());
+    }
+
+    private static String textAfterPath(URI uri) {
+        String query = uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery();
+        String fragment = uri.getRawFragment() == null ? "" : "#" + uri.getRawFragment();
+        return query + fragment;
+    }
+
+    private static int containerLength(String path, int firstGlob) {
+        return path.lastIndexOf('/', firstGlob) + 1;
     }
 
     private static boolean hasGlobCharacters(String path) {
@@ -278,6 +404,9 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
     }
 
     private static int indexOfGlobCharacter(String path) {
+        if (path == null) {
+            return -1;
+        }
         for (int index = 0; index < path.length(); index++) {
             if ("*?{}[]".indexOf(path.charAt(index)) >= 0) {
                 return index;

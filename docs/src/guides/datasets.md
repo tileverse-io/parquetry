@@ -1,6 +1,6 @@
 # Multi-file datasets
 
-You have a directory, a bucket prefix or a Hive-partitioned tree of Parquet files sharing one schema, and want to query them as one table. `parquetry-catalog` reads them as one dataset: one count, one stream of rows, and the files unable to match the filter left unopened. This guide reads a directory of two files, then shows remote files, partitions, and one dataset per file.
+You have a directory, a bucket prefix or a Hive-partitioned tree of Parquet files sharing one schema, and want to query them as one table. `parquetry-catalog` reads them as one dataset: one count, one stream of rows, and the files unable to match the filter left unopened. This guide reads a directory of two files, then shows remote files, partitions, and one dataset per file or per partition.
 
 It needs `parquetry-catalog`, with the BOM imported as in [Getting started](../getting-started.md#add-the-dependency):
 
@@ -130,11 +130,25 @@ country=UY/part-0.parquet                KEEP               2   kept
 
 The files of the sample have no `country` column. The dataset then adds one, after the columns of the files. For the rows of a file, the added column holds the value written in the path of that file. Its type comes from the values in the paths: whole numbers, decimal numbers, dates written as `yyyy-MM-dd`, or strings otherwise. A file with a `country` column of its own keeps it, and the path value prunes that column.
 
+`key=value` folders above the listed directory count as partitions too: listing `cities/country=UY/` still gives the `country` column. File names never do: `country=UY.parquet` is a file, not a partition.
+
 Such an added column cannot hold null partitions: a path segment `country=__HIVE_DEFAULT_PARTITION__` fails `dataset(name)` with an `IllegalStateException`.
 
 ## One dataset per file
 
-`FilesetCatalog.openPerFile(files)` makes each listed file a dataset of its own, named after the file without its extension. The files need not share a schema. Over a directory holding `rivers.parquet` and `lakes.parquet`, `catalog.datasets()` returns `[lakes, rivers]`.
+`FilesetCatalog.openPerFile(files)` makes each listed file its own dataset, named after the file without its extension. The files need not share a schema. Over a directory holding `rivers.parquet` and `lakes.parquet`, `catalog.datasets()` returns `[lakes, rivers]`.
+
+## One dataset per partition
+
+`FilesetCatalog.openPerPartition(files, partitionDepth)` makes each Hive partition its own dataset. The files below the same `key=value` folders are merged. The dataset is named after those folders, as a valid XML name: `theme=buildings/type=building/` becomes `theme_buildings_type_building`. Files outside any `key=value` folder become datasets too, named after the file.
+
+`partitionDepth` limits the split to the first levels of the tree:
+
+- `OptionalInt.empty()` splits on all levels.
+- `OptionalInt.of(1)` splits on the first level only. `theme=buildings/` is the dataset `theme_buildings`, holding the files of all its `type=` folders. `type` is then a column, and a filter on it skips the files of the other types.
+- `OptionalInt.of(0)` does not split. The partitioned files below the same folder form one dataset, named after that folder.
+
+Opening the catalog reads no file. `dataset(name)` reads the footers of that partition only.
 
 ## Where to go next
 

@@ -475,7 +475,11 @@ public final class FilesetDataset implements GeoParquetDataset {
         return columns;
     }
 
-    /** The physical leaf columns the decoded batch presents for {@code projection}, in the file's depth-first order. */
+    /**
+     * The physical leaf columns presented by the decoded batch for {@code projection}, in the file's depth-first order.
+     * A projected name selects the leaves at or below it: a group name such as {@code names} selects
+     * {@code names.primary} and the other leaves of the group.
+     */
     private List<ColumnPath> presentedPhysicalColumns(Projection projection) {
         List<ColumnPath> fileLeaves = fileSchema.leafColumns();
         Optional<Set<ColumnPath>> names = projectedNames(projection);
@@ -485,11 +489,20 @@ public final class FilesetDataset implements GeoParquetDataset {
         Set<ColumnPath> kept = names.get();
         List<ColumnPath> presented = new ArrayList<>();
         for (ColumnPath leaf : fileLeaves) {
-            if (kept.contains(leaf)) {
+            if (isAtOrBelowAny(leaf, kept)) {
                 presented.add(leaf);
             }
         }
         return presented;
+    }
+
+    private static boolean isAtOrBelowAny(ColumnPath leaf, Set<ColumnPath> names) {
+        for (ColumnPath name : names) {
+            if (leaf.isAtOrBelow(name)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** The projected column names, or empty for {@link Projection#ALL} (which presents every column). */

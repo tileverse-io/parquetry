@@ -23,10 +23,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.SequencedMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 import io.tileverse.parquetry.data.FooterMetadataCache;
@@ -47,12 +49,12 @@ import io.tileverse.parquetry.schema.ParquetSchemaException;
 import io.tileverse.parquetry.schema.geo.geoparquet.GeoParquetMetadata;
 
 /**
- * The file-based {@link DatasetCatalog}: it resolves datasets from a {@link FileSource} in one of two groupings.
+ * The file-based {@link DatasetCatalog}: it resolves datasets from a {@link FileSource} in one of three groupings.
  * {@link #open} merges every matched file into one {@link FilesetDataset} (all files must share a schema by equality),
  * whether that source is a single file, a directory glob, or a Hive-partitioned tree. {@link #openPerFile} publishes
- * each listed file as its own single-file dataset. Both open forms read no file bytes: dataset names derive from the
- * listing (and {@link CatalogOptions#datasetName()}) alone, and a dataset is built, its footers fetched and decoded,
- * only when {@link #dataset(String)} first resolves it.
+ * each listed file as its own single-file dataset. {@link #openPerPartition} publishes one dataset per Hive partition.
+ * The open forms read no file bytes: dataset names derive from the listing (and {@link CatalogOptions#datasetName()})
+ * alone, and a dataset is built, its footers fetched and decoded, only when {@link #dataset(String)} first resolves it.
  *
  * <p>Resolving the merged dataset gathers every file's metadata in one pass (schema, GeoParquet {@code geo} metadata,
  * row count, and Hive partition values), reading a footer only when {@link FooterMetadataCache} does not already hold
@@ -63,9 +65,10 @@ import io.tileverse.parquetry.schema.geo.geoparquet.GeoParquetMetadata;
  * into an appended column), the per-file {@code geo} metadata is unioned ({@link GeoMetadataAggregator#aggregate}), and
  * one {@link FilesetDataset} is built with per-file partition {@link FileStats} for pruning.
  *
- * <p>Hive {@code key=value} segments are a physical-column pruning aid, never a dataset discriminator: the whole tree
- * is one dataset. The scale ceiling is the first resolution of a merged dataset, which pays one footer read for every
- * file not yet in the cache; that is acceptable for moderate file counts.
+ * <p>In {@link #open}, Hive {@code key=value} segments are a pruning aid: the whole tree is one dataset. In
+ * {@link #openPerPartition}, they also tell datasets apart. A {@code key=value} folder above the listing root is a
+ * partition too, and its key becomes a column. The scale ceiling is the first resolution of a merged dataset, which
+ * pays one footer read for every file not yet in the cache; that is acceptable for moderate file counts.
  *
  * <p>The catalog owns the byte sources it opens and the {@link FileSource}; {@link #close()} releases both.
  */
@@ -110,13 +113,10 @@ public final class FilesetCatalog implements DatasetCatalog {
      * @throws java.io.UncheckedIOException if the source fails to list
      */
     public static FilesetCatalog open(FileSource source, CatalogOptions options) {
-        Objects.requireNonNull(source, "source");
+        requireSource(source);
         Objects.requireNonNull(options, "options");
 
-        List<FileEntry> files = listSorted(source);
-        if (files.isEmpty()) {
-            throw closeAndReportNoFiles(source);
-        }
+        List<FileEntry> files = listFiles(source);
         String name = options.datasetName().orElseGet(() -> deriveName(files, source.root()));
         return new FilesetCatalog(source, List.of(name), Map.of(name, new PendingDataset(files, options)), false);
     }
@@ -140,21 +140,79 @@ public final class FilesetCatalog implements DatasetCatalog {
      * @throws java.io.UncheckedIOException if the source fails to list
      */
     public static FilesetCatalog openPerFile(FileSource source) {
-        Objects.requireNonNull(source, "source");
-        List<FileEntry> files = listSorted(source);
-        if (files.isEmpty()) {
-            throw closeAndReportNoFiles(source);
-        }
+        requireSource(source);
+        return openEnumerating(source, FilesetCatalog::fileEntriesByDatasetName);
+    }
+
+    /**
+     * Opens a catalog publishing one dataset per Hive partition. The files below the same {@code key=value} folders
+     * merge into one dataset, and must share a schema by equality. A file outside any {@code key=value} folder is its
+     * own dataset. The names follow the layer names of the GeoTools community GeoParquet store: {@code theme=a/type=x}
+     * gives {@code theme_a_type_x}, and a plain file gives its name without the {@code .parquet} suffix. Datasets keep
+     * the order of their first file in relative-path order.
+     *
+     * <p>{@code partitionDepth} limits the partition levels used to tell datasets apart. Empty means all levels. A
+     * depth of {@code N} keeps the first {@code N} levels, and the deeper levels become filterable columns of the
+     * merged dataset. A depth of zero merges the partitioned files below the same base folder into one dataset, named
+     * after that folder.
+     *
+     * <p>Open reads no file bytes: a dataset is built from the files of its partition only when
+     * {@link #dataset(String)} first resolves it.
+     *
+     * @throws IllegalArgumentException if {@code source} lists no files, or if {@code partitionDepth} is negative
+     * @throws IllegalStateException if two partitions derive the same dataset name
+     * @throws java.io.UncheckedIOException if the source fails to list
+     */
+    public static FilesetCatalog openPerPartition(FileSource source, OptionalInt partitionDepth) {
+        requireSource(source);
+        Objects.requireNonNull(partitionDepth, "partitionDepth");
+        requireNonNegativeDepth(source, partitionDepth);
+        return openEnumerating(source, files -> partitionsByDatasetName(source.root(), files, partitionDepth));
+    }
+
+    /**
+     * Opens a catalog listing several datasets, named by {@code naming} from the sorted listing. A naming failure
+     * closes the source before it propagates.
+     */
+    private static FilesetCatalog openEnumerating(
+            FileSource source, Function<List<FileEntry>, SequencedMap<String, PendingDataset>> naming) {
+        List<FileEntry> files = listFiles(source);
         try {
-            SequencedMap<String, PendingDataset> byName = fileEntriesByDatasetName(files);
+            SequencedMap<String, PendingDataset> byName = naming.apply(files);
             return new FilesetCatalog(source, List.copyOf(byName.keySet()), byName, true);
         } catch (RuntimeException failure) {
-            RuntimeException cleanup = closeAll(List.of(), source);
-            if (cleanup != null) {
-                failure.addSuppressed(cleanup);
-            }
-            throw failure;
+            throw closeAfter(source, failure);
         }
+    }
+
+    private static void requireSource(FileSource source) {
+        Objects.requireNonNull(source, "source");
+    }
+
+    // The depth is checked before the listing: a remote listing can be slow, and a wrong depth fails without it.
+    private static void requireNonNegativeDepth(FileSource source, OptionalInt partitionDepth) {
+        try {
+            PartitionGrouping.requireNonNegative(partitionDepth);
+        } catch (IllegalArgumentException negative) {
+            throw closeAfter(source, negative);
+        }
+    }
+
+    /**
+     * The files of {@code source} in relative-path order. A failed or empty listing closes the source before its
+     * failure propagates.
+     */
+    private static List<FileEntry> listFiles(FileSource source) {
+        List<FileEntry> files;
+        try {
+            files = listSorted(source);
+        } catch (RuntimeException listingFailure) {
+            throw closeAfter(source, listingFailure);
+        }
+        if (files.isEmpty()) {
+            throw closeAfter(source, new IllegalArgumentException("no files found at " + source.root()));
+        }
+        return files;
     }
 
     private static SequencedMap<String, PendingDataset> fileEntriesByDatasetName(List<FileEntry> files) {
@@ -168,6 +226,17 @@ public final class FilesetCatalog implements DatasetCatalog {
                         "files '" + colliding.files().get(0).relativePath() + "' and '" + file.relativePath()
                                 + "' both derive the dataset name '" + name + "'");
             }
+        }
+        return byName;
+    }
+
+    private static SequencedMap<String, PendingDataset> partitionsByDatasetName(
+            URI root, List<FileEntry> files, OptionalInt partitionDepth) {
+        SequencedMap<String, PendingDataset> byName = new LinkedHashMap<>();
+        for (PartitionGrouping.Group group : PartitionGrouping.group(root, files, partitionDepth)) {
+            CatalogOptions options =
+                    CatalogOptions.builder().datasetName(group.name()).build();
+            byName.put(group.name(), new PendingDataset(group.files(), options));
         }
         return byName;
     }
@@ -227,7 +296,7 @@ public final class FilesetCatalog implements DatasetCatalog {
             }
             perFileGeo.add(parseGeoMetadata(file.geoJson(), files.get(index)));
             Map<String, String> partitions =
-                    HivePartitionResolver.partitionValues(files.get(index).relativePath());
+                    HivePartitionResolver.partitionValues(root, files.get(index).relativePath());
             perFilePartitions.add(partitions);
             perFileFooterStats.add(file.fileStats());
         }
@@ -368,10 +437,9 @@ public final class FilesetCatalog implements DatasetCatalog {
         return dot > 0 ? base.substring(0, dot) : base;
     }
 
-    /** Closes {@code source} and returns the no-files failure, with any close failure attached as suppressed. */
-    private static IllegalArgumentException closeAndReportNoFiles(FileSource source) {
+    /** Closes {@code source} and returns {@code failure}, with any close failure attached as suppressed. */
+    private static RuntimeException closeAfter(FileSource source, RuntimeException failure) {
         RuntimeException cleanup = closeAll(List.of(), source);
-        IllegalArgumentException failure = new IllegalArgumentException("no files found at " + source.root());
         if (cleanup != null) {
             failure.addSuppressed(cleanup);
         }

@@ -55,7 +55,7 @@ public final class NestedFixtures {
      * Columns: {@code id} INTEGER, {@code geometry} GEOMETRY, {@code brand} STRUCT(name VARCHAR), {@code addresses}
      * LIST&lt;STRUCT(locality VARCHAR, postcode VARCHAR)&gt;, {@code tags} MAP(VARCHAR, VARCHAR).
      */
-    static void writeSample(Path target) throws SQLException, IOException {
+    public static void writeSample(Path target) throws SQLException, IOException {
         Files.deleteIfExists(target);
         try (Connection conn = DriverManager.getConnection("jdbc:duckdb:");
                 Statement stmt = conn.createStatement()) {

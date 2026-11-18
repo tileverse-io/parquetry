@@ -42,7 +42,7 @@ You run GeoServer or GeoServer Cloud and want to publish GeoParquet files as map
 
 ## What a layer gets
 
-A layer served by the Parquetry store reads its files from a local volume, an HTTP server, Amazon S3, Azure Blob Storage or Google Cloud Storage. A file, a directory of files or a tree of Hive partitions can be one layer, and a directory can also give one layer per file.
+Layers served by the Parquetry store read their files from a local volume, an HTTP server, Amazon S3, Azure Blob Storage or Google Cloud Storage. One layer can be a single file, a directory of files or a tree of Hive partitions. A directory can also be split into one layer per file, or one per Hive partition.
 
 The store pushes the filters of map and WFS requests into the read. A Parquet file stores its rows in blocks called row groups, and the values of a column inside a row group in pages. The read skips the row groups and pages unable to match the filter, and fetches the rest with byte-range requests. At small map scales, it also skips the parts of the files landing on pixels already drawn.
 
