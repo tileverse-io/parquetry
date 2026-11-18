@@ -86,6 +86,10 @@ class GeoMetadataAggregatorTest {
     private static final String GEO_WITHOUT_BBOX =
             "{\"version\":\"1.1.0\",\"primary_column\":\"geometry\",\"columns\":{\"geometry\":{\"encoding\":\"WKB\",\"geometry_types\":[\"Point\"]}}}";
 
+    // The primary "geometry" column with an empty geometry_types list.
+    private static final String GEO_NO_TYPES =
+            "{\"version\":\"1.1.0\",\"primary_column\":\"geometry\",\"columns\":{\"geometry\":{\"encoding\":\"WKB\",\"geometry_types\":[],\"bbox\":[0,0,10,10]}}}";
+
     @Test
     void unionsBboxAndGeometryTypes() {
         GeoParquetMetadata a = GeoParquetMetadata.parse(GEO_A);
@@ -122,7 +126,7 @@ class GeoMetadataAggregatorTest {
     }
 
     @Test
-    void aFileWithoutGeoMetadataLeavesTheBboxUnknown() {
+    void fileWithoutGeoIsUnknown() {
         GeoParquetMetadata a = GeoParquetMetadata.parse(GEO_A);
 
         Optional<GeoParquetMetadata> merged =
@@ -130,7 +134,58 @@ class GeoMetadataAggregatorTest {
 
         GeoColumn geometry = merged.orElseThrow().columns().get("geometry");
         assertThat(geometry.bbox()).isEmpty();
-        assertThat(geometry.geometryTypes()).containsExactly("Point");
+        assertThat(geometry.geometryTypes()).isEmpty();
+    }
+
+    // GeoParquet reads an empty geometry_types list as unknown.
+    @Test
+    void emptyTypesAreUnknown() {
+        GeoParquetMetadata a = GeoParquetMetadata.parse(GEO_A);
+        GeoParquetMetadata noTypes = GeoParquetMetadata.parse(GEO_NO_TYPES);
+
+        Optional<GeoParquetMetadata> merged = GeoMetadataAggregator.aggregate(eachFile(a, noTypes));
+
+        assertThat(merged.orElseThrow().columns().get("geometry").geometryTypes())
+                .isEmpty();
+    }
+
+    // The second file holds geometry2 physically but its geo metadata leaves it out.
+    @Test
+    void undeclaredColumnIsUnknown() {
+        GeoParquetMetadata twoColumns = GeoParquetMetadata.parse(GEO_TWO_COLUMNS);
+        GeoParquetMetadata onlyGeometry = GeoParquetMetadata.parse(GEO_ONLY_GEOMETRY);
+        FileGeoMetadata undeclared = new FileGeoMetadata(
+                "b.parquet",
+                schema(List.of(binaryColumn("geometry", null), binaryColumn("geometry2", null))),
+                Optional.of(onlyGeometry));
+
+        Optional<GeoParquetMetadata> merged =
+                GeoMetadataAggregator.aggregate(List.of(withGeo("a.parquet", twoColumns), undeclared));
+
+        assertThat(merged.orElseThrow().columns().get("geometry2").geometryTypes())
+                .isEmpty();
+    }
+
+    @Test
+    void fileWithoutColumnKeepsTypes() {
+        GeoParquetMetadata twoColumns = GeoParquetMetadata.parse(GEO_TWO_COLUMNS);
+        GeoParquetMetadata onlyGeometry = GeoParquetMetadata.parse(GEO_ONLY_GEOMETRY);
+
+        Optional<GeoParquetMetadata> merged = GeoMetadataAggregator.aggregate(eachFile(twoColumns, onlyGeometry));
+
+        assertThat(merged.orElseThrow().columns().get("geometry2").geometryTypes())
+                .containsExactly("LineString");
+    }
+
+    @Test
+    void plainFileKeepsTypes() {
+        GeoParquetMetadata a = GeoParquetMetadata.parse(GEO_A);
+
+        Optional<GeoParquetMetadata> merged =
+                GeoMetadataAggregator.aggregate(List.of(withoutGeo("plain.parquet", "value"), withGeo("a.parquet", a)));
+
+        assertThat(merged.orElseThrow().columns().get("geometry").geometryTypes())
+                .containsExactly("Point");
     }
 
     @Test
