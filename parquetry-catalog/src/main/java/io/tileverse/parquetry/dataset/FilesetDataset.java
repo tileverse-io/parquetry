@@ -16,6 +16,10 @@
 package io.tileverse.parquetry.dataset;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -31,12 +35,13 @@ import com.google.errorprone.annotations.MustBeClosed;
 
 import io.tileverse.parquetry.columnar.ParquetRecordBatch;
 import io.tileverse.parquetry.data.ReadOptions;
+import io.tileverse.parquetry.dataset.FileSchemaUnion.ColumnShape;
+import io.tileverse.parquetry.dataset.FileSchemaUnion.FileShape;
 import io.tileverse.parquetry.dataset.explain.DatasetExplainPlan;
 import io.tileverse.parquetry.dataset.explain.FileExplain;
 import io.tileverse.parquetry.dataset.explain.Outcome;
 import io.tileverse.parquetry.dataset.explain.Totals;
 import io.tileverse.parquetry.filter.Bbox;
-import io.tileverse.parquetry.filter.ConstantColumn;
 import io.tileverse.parquetry.filter.ConstantFolding;
 import io.tileverse.parquetry.filter.Predicate;
 import io.tileverse.parquetry.filter.Projection;
@@ -56,26 +61,33 @@ import io.tileverse.parquetry.materializer.Materializer;
 import io.tileverse.parquetry.record.ParquetRecord;
 import io.tileverse.parquetry.schema.ColumnPath;
 import io.tileverse.parquetry.schema.ParquetSchema;
+import io.tileverse.parquetry.schema.ParquetSchemaException;
+import io.tileverse.parquetry.schema.PrimitiveKind;
+import io.tileverse.parquetry.schema.SchemaNode;
 import io.tileverse.parquetry.schema.geo.geoparquet.GeoColumn;
 import io.tileverse.parquetry.schema.geo.geoparquet.GeoParquetMetadata;
 import io.tileverse.parquetry.schema.geo.geoparquet.GeometryColumns;
 
 /**
- * A {@link GeoParquetDataset} composed from one or many same-schema Parquet files. Before each query it prunes files
- * whose Hive partition value cannot match the predicate (the same {@link FilePruner} path the Iceberg backend uses, fed
- * from path values as exact statistics) and reads only the survivors. The dataset keeps only compact per-file planning
- * state (schema, partition values, footer-derived {@link FileStats}): each query opens a surviving file's reader when
- * its read reaches that file, at most {@code maxConcurrentFiles} at a time, and lets the reader go when the file is
- * drained. A one-file dataset is the exception - it keeps the {@link ParquetSource} the catalog's gather pass already
- * parsed, since re-decoding a single large footer per query would cost more than it retains.
+ * A {@link GeoParquetDataset} composed from one or many Parquet files. Its schema is the union of the top-level columns
+ * of its files (see {@link FileSchemaUnion}), and each file is read in that schema: a column missing from a file reads
+ * as null for the rows of that file, and a narrower number is widened. Before each query it prunes files whose Hive
+ * partition value cannot match the predicate (the same {@link FilePruner} path the Iceberg backend uses, fed from path
+ * values as exact statistics) and reads only the survivors. A filter treats a column missing from a file as null:
+ * {@code col = 5} skips the file, and {@code col IS NULL} keeps its rows. The dataset keeps only compact per-file
+ * planning state (schema, partition values, footer-derived {@link FileStats}): each query opens a surviving file's
+ * reader when its read reaches that file, at most {@code maxConcurrentFiles} at a time, and lets the reader go when the
+ * file is drained. A one-file dataset is the exception - it keeps the {@link ParquetSource} the catalog's gather pass
+ * already parsed, since re-decoding a single large footer per query would cost more than it retains.
  */
 public final class FilesetDataset implements GeoParquetDataset {
 
     private final String name;
-    private final ParquetSchema fileSchema;
+    private final FileSchemaUnion union;
     private final ParquetSource singleFile;
     private final ParquetSchema augmentedSchema;
     private final HivePartitioning partitioning;
+    private final List<SchemaNode.Primitive> syntheticLeaves;
     private final List<Map<String, String>> perFilePartitions;
     private final List<ByteRangeSource> sources;
     private final List<String> locations;
@@ -85,20 +97,20 @@ public final class FilesetDataset implements GeoParquetDataset {
     private final Optional<ColumnPath> primaryGeometry;
     private final Optional<BoundingBox> aggregatedBounds;
     private final OpenOptions openOptions;
+    private final Map<ColumnPath, String> columnsNullInSomeFiles;
 
     /**
-     * Builds a dataset over the given files. The files behind {@code sources} must agree on {@code fileSchema} by
-     * equality; the catalog verifies this when it gathers them, and a dataset built directly must be given files that
-     * already agree. {@code singleFile} holds the source already parsed by the gather pass, and is present exactly for
-     * a one-file dataset. The dataset advertises cheap bounds when {@code geoMetadata} declares them, whatever
-     * {@code capabilities} says about them.
+     * Builds a dataset over the given files. {@code union} is the union of the schemas of the files behind
+     * {@code sources}, in the same order; the catalog builds it when it gathers them. {@code singleFile} holds the
+     * source already parsed by the gather pass, and is present exactly for a one-file dataset. The dataset advertises
+     * cheap bounds when {@code geoMetadata} declares them, whatever {@code capabilities} says about them.
      */
     // The construction inputs are cohesive dataset state the catalog resolves in one place, not a long argument
     // list worth bundling into a parameter object.
     @SuppressWarnings("java:S107")
     public FilesetDataset(
             String name,
-            ParquetSchema fileSchema,
+            FileSchemaUnion union,
             Optional<ParquetSource> singleFile,
             PartitionContext partitions,
             List<ByteRangeSource> sources,
@@ -107,7 +119,7 @@ public final class FilesetDataset implements GeoParquetDataset {
             Optional<GeoParquetMetadata> geoMetadata,
             OpenOptions openOptions) {
         this.name = Objects.requireNonNull(name, "name");
-        this.fileSchema = Objects.requireNonNull(fileSchema, "fileSchema");
+        this.union = Objects.requireNonNull(union, "union");
         Objects.requireNonNull(singleFile, "singleFile");
         Objects.requireNonNull(partitions, "partitions");
         if (singleFile.isPresent() != (sources.size() == 1)) {
@@ -117,16 +129,60 @@ public final class FilesetDataset implements GeoParquetDataset {
         this.singleFile = singleFile.orElse(null);
         this.augmentedSchema = partitions.augmentedSchema();
         this.partitioning = partitions.partitioning();
+        this.syntheticLeaves = List.copyOf(partitioning.syntheticLeaves());
         this.perFilePartitions = partitions.perFilePartitions();
         this.partitionStats = partitions.partitionStats();
         this.sources = List.copyOf(sources);
         this.locations = List.copyOf(locations);
         this.geoMetadata = Objects.requireNonNull(geoMetadata, "geoMetadata");
-        this.primaryGeometry = GeometryColumns.primary(fileSchema, geoMetadata);
+        this.primaryGeometry = GeometryColumns.primary(union.schema(), geoMetadata);
         this.aggregatedBounds = geoMetadata.flatMap(FilesetDataset::declaredBounds);
         Objects.requireNonNull(capabilities, "capabilities");
         this.capabilities = advertisingDeclaredBounds(capabilities, aggregatedBounds.isPresent());
         this.openOptions = Objects.requireNonNull(openOptions, "openOptions");
+        this.columnsNullInSomeFiles = collectColumnsNullInSomeFiles();
+    }
+
+    /**
+     * The top-level columns presented as null by some files, in the order of the schema, each with the first such file.
+     * A column missing from a file counts unless the path of the file gives its value. A path-only Hive key counts when
+     * the path of a file has no value for it, or the null partition.
+     */
+    private Map<ColumnPath, String> collectColumnsNullInSomeFiles() {
+        Map<ColumnPath, String> firstFileByColumn = new HashMap<>();
+        for (int index = 0; index < locations.size(); index++) {
+            for (ColumnPath column : columnsReadAsNull(index)) {
+                firstFileByColumn.putIfAbsent(column, locations.get(index));
+            }
+        }
+        Map<ColumnPath, String> inSchemaOrder = new LinkedHashMap<>();
+        for (SchemaNode column : augmentedSchema.root().children()) {
+            ColumnPath path = ColumnPath.of(column.name());
+            String location = firstFileByColumn.get(path);
+            if (location != null) {
+                inSchemaOrder.put(path, location);
+            }
+        }
+        return Collections.unmodifiableMap(inSchemaOrder);
+    }
+
+    private Set<ColumnPath> columnsReadAsNull(int index) {
+        Map<String, String> partitionValues = perFilePartitions.get(index);
+        Set<ColumnPath> missing = new LinkedHashSet<>();
+        for (ColumnShape column : union.shapeOf(index).columns()) {
+            if (column instanceof ColumnShape.Missing) {
+                missing.add(ColumnPath.of(column.name()));
+            }
+        }
+        Set<ColumnPath> fromPath =
+                partitioning.constantMap(partitionValues, missing).keySet();
+        Set<ColumnPath> nulls = new LinkedHashSet<>(partitioning.nullColumns(partitionValues));
+        for (ColumnPath column : missing) {
+            if (!fromPath.contains(column)) {
+                nulls.add(column);
+            }
+        }
+        return nulls;
     }
 
     /**
@@ -189,35 +245,60 @@ public final class FilesetDataset implements GeoParquetDataset {
     }
 
     @Override
+    public Map<ColumnPath, String> columnsNullInSomeFiles() {
+        return columnsNullInSomeFiles;
+    }
+
+    @Override
     public Optional<BoundingBox> bounds(Predicate predicate, ReadOptions options) {
         if (isUnfiltered(predicate) && aggregatedBounds.isPresent()) {
             return aggregatedBounds;
         }
         // No aggregated metadata box exists when the files' geo metadata declares no bbox (or there is no geo
         // metadata at all); the bounds then come from scanning, never from reporting empty over a non-empty dataset.
-        return boundsOfSurvivors(pruneSurvivors(predicate), predicate, options);
+        return boundsOfSurvivors(survivorsWithGeometry(predicate), predicate, options);
     }
 
     /**
      * {@inheritDoc}
      *
      * <p>Answered from the per-file footer statistics gathered at open: the aggregated metadata box for the unfiltered
-     * query, else the union of the surviving files' geometry boxes. No file is re-read.
+     * query, else the union of the surviving files' geometry boxes. A file without the geometry column adds nothing. No
+     * file is re-read.
      */
     @Override
     public Optional<BoundingBox> estimatedBounds(Predicate predicate) {
         if (isUnfiltered(predicate) && aggregatedBounds.isPresent()) {
             return aggregatedBounds;
         }
-        BoundsAccumulator union = new BoundsAccumulator();
-        for (int index : pruneSurvivors(predicate)) {
+        BoundsAccumulator extent = new BoundsAccumulator();
+        for (int index : survivorsWithGeometry(predicate)) {
             Optional<BoundingBox> fileBox = footerStatsBox(index);
             if (fileBox.isEmpty()) {
                 return Optional.empty();
             }
-            union.union(fileBox.orElseThrow());
+            extent.union(fileBox.orElseThrow());
         }
-        return union.snapshot();
+        return extent.snapshot();
+    }
+
+    /**
+     * The files surviving {@code predicate}, without the files lacking the primary geometry column. Such a file holds
+     * no geometry and adds nothing to the bounds of the dataset.
+     */
+    private List<Integer> survivorsWithGeometry(Predicate predicate) {
+        List<Integer> survivors = new ArrayList<>();
+        for (int index : pruneSurvivors(predicate)) {
+            if (!lacksPrimaryGeometry(index)) {
+                survivors.add(index);
+            }
+        }
+        return survivors;
+    }
+
+    private boolean lacksPrimaryGeometry(int index) {
+        Set<ColumnPath> missingPaths = union.shapeOf(index).missingPaths();
+        return primaryGeometry.isPresent() && missingPaths.contains(primaryGeometry.orElseThrow());
     }
 
     /**
@@ -249,21 +330,22 @@ public final class FilesetDataset implements GeoParquetDataset {
     }
 
     /**
-     * Folds one survivor file's matching-row bounds into the shared accumulator. The predicate folds against the file's
-     * synthetic partition constants exactly as its reads fold it, through the same {@link #oneFileQuery} the reads use;
-     * a file whose folded query is always false contributes nothing. A file whose footer geometry box the accumulated
-     * bounds already cover is skipped before the engine runs. Runs on a fan-out virtual thread, or on the calling
-     * thread when there is a single survivor.
+     * Folds one survivor file's matching-row bounds into the shared accumulator. The predicate folds against the
+     * partition constants and the null columns of the file, as its reads fold it; a file whose folded predicate is
+     * always false contributes nothing. The folded predicate names columns of the file only, and the bounds need
+     * nothing else: the file is bounded in its own schema. A file whose footer geometry box the accumulated bounds
+     * already cover is skipped before the engine runs. Runs on a fan-out virtual thread, or on the calling thread when
+     * there is a single survivor.
      */
     private void foldOneFileBounds(int index, Predicate predicate, ReadOptions options, BoundsAccumulator accumulator) {
-        Query query = oneFileQuery(index, predicate, Projection.ALL);
-        if (query == null) {
+        Predicate residual = residualFor(index, predicate);
+        if (residual.equals(Predicate.ALWAYS_FALSE)) {
             return;
         }
         if (accumulatedBoundsCoverFooter(index, accumulator)) {
             return;
         }
-        openFile(index).bounds(query, options).ifPresent(accumulator::union);
+        openFile(index).bounds(residual, options).ifPresent(accumulator::union);
     }
 
     /**
@@ -296,6 +378,7 @@ public final class FilesetDataset implements GeoParquetDataset {
     @MustBeClosed
     public <T> Stream<T> read(
             Predicate predicate, Projection projection, Materializer<T> materializer, ReadOptions options) {
+        requirePlainProjection(projection);
         List<Integer> survivors = pruneSurvivors(predicate);
         if (survivors.isEmpty()) {
             return Stream.empty();
@@ -323,6 +406,7 @@ public final class FilesetDataset implements GeoParquetDataset {
     @Override
     @MustBeClosed
     public Stream<ParquetRecordBatch> readBatches(Predicate predicate, Projection projection, ReadOptions options) {
+        requirePlainProjection(projection);
         List<Integer> survivors = pruneSurvivors(predicate);
         if (survivors.isEmpty()) {
             return Stream.empty();
@@ -339,6 +423,48 @@ public final class FilesetDataset implements GeoParquetDataset {
                 survivors.size(),
                 dense -> readOneFileBatches(survivors.get(dense), predicate, projection, options),
                 maxConcurrentFiles());
+    }
+
+    /**
+     * Rejects a projection read differently by the files of a non-uniform dataset. Such a dataset presents a file
+     * through a produce set built from the projected names alone. A rename, a constant, a null or a row position column
+     * would apply to some files and not to others, and an unknown name would fail in some files only. A uniform dataset
+     * reads the projection as given in each file.
+     *
+     * @throws ParquetSchemaException for a column other than a physical column read under its own name, or for names
+     *     unknown to the schema of the dataset
+     */
+    private void requirePlainProjection(Projection projection) {
+        if (union.uniform() || !(projection instanceof Projection.Of(SequencedSet<Projection.Column> columns))) {
+            return;
+        }
+        for (Projection.Column column : columns) {
+            requirePlainColumn(column);
+        }
+        requireKnownNames(columns);
+    }
+
+    private static void requirePlainColumn(Projection.Column column) {
+        boolean plain =
+                column instanceof Projection.Column.Physical(ColumnPath name, ColumnPath source) && name.equals(source);
+        if (!plain) {
+            String message = "projection column '%s' is not a plain column: the files of this dataset differ in their"
+                    + " columns, and a projection selects them by name only";
+            throw new ParquetSchemaException(message.formatted(column.name().dot()));
+        }
+    }
+
+    private void requireKnownNames(SequencedSet<Projection.Column> columns) {
+        List<String> unknown = new ArrayList<>();
+        for (Projection.Column column : columns) {
+            if (augmentedSchema.find(column.name()).isEmpty()) {
+                unknown.add(column.name().dot());
+            }
+        }
+        if (!unknown.isEmpty()) {
+            Collections.sort(unknown);
+            throw new ParquetSchemaException("projection references unknown column(s): " + String.join(", ", unknown));
+        }
     }
 
     /**
@@ -439,66 +565,212 @@ public final class FilesetDataset implements GeoParquetDataset {
 
     /**
      * The one-file {@link Query} for the file at {@code index}: the predicate folded against this file's synthetic
-     * constants, the projection split to its physical columns, and the projected synthetic columns presented as the
-     * output shape's constant columns. Returns null when the folded predicate is always false (the file is skipped).
+     * constants, and the projection presented in the dataset schema. Returns null when the folded predicate is always
+     * false (the file is skipped).
      *
-     * <p>With no projected synthetic columns this is the identity shape (the all-files fast path). Otherwise the output
-     * is the file's physical columns in decode order followed by the projected constants, the same order the appended
-     * physical-then-constant batch presented.
+     * <p>A file holding the columns of the dataset with their types, read without projected synthetic columns, reads
+     * the projection as given. This is the case of each file of a uniform dataset. Other files read through the produce
+     * set of {@link #produceSet}. That set follows the order of the dataset schema. A file read without reshaping keeps
+     * the order of its own columns: when that order differs from the dataset order, the query selects the columns in
+     * the dataset order.
      */
     private Query oneFileQuery(int index, Predicate predicate, Projection projection) {
         Predicate residual = residualFor(index, predicate);
         if (residual.equals(Predicate.ALWAYS_FALSE)) {
             return null;
         }
-        Map<String, String> filePartitions = perFilePartitions.get(index);
-        List<ConstantColumn> constants = projectedConstants(projection, filePartitions);
-        if (constants.isEmpty()) {
-            return Query.of(residual, physicalProjection(projection));
+        return fileQuery(index, residual, projection);
+    }
+
+    /** The one-file {@link Query} of {@link #oneFileQuery}, given the folded predicate of the file. */
+    private Query fileQuery(int index, Predicate residual, Projection projection) {
+        FileShape shape = union.shapeOf(index);
+        Projection fileProjection = fileProjection(index, shape, projection);
+        if (shape.inUnionOrder() || reshapes(fileProjection)) {
+            return Query.of(residual, fileProjection);
         }
-        return Query.of(residual, Projection.of(produceSet(projection, constants)));
+        return Query.builder(residual, fileProjection)
+                .outputColumns(datasetColumns(projection))
+                .build();
+    }
+
+    /** The projection of a read of the file at {@code index}: the projection as given, or a produce set. */
+    private Projection fileProjection(int index, FileShape shape, Projection projection) {
+        if (!projectsSyntheticColumns(projection) && holdsDatasetColumns(shape)) {
+            return projection;
+        }
+        return Projection.of(produceSet(shape, projection, partitionConstants(index)));
+    }
+
+    /** Whether {@code projection} selects a synthetic (path-only) partition column. */
+    private boolean projectsSyntheticColumns(Projection projection) {
+        Optional<Set<ColumnPath>> names = projectedNames(projection);
+        for (SchemaNode.Primitive leaf : syntheticLeaves) {
+            if (isProjected(ColumnPath.of(leaf.name()), names)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean reshapes(Projection fileProjection) {
+        return fileProjection instanceof Projection.Of of && of.needsShaping();
+    }
+
+    /** The top-level columns of the dataset schema selected by {@code projection}, in the order of that schema. */
+    private List<ColumnPath> datasetColumns(Projection projection) {
+        Optional<Set<ColumnPath>> names = projectedNames(projection);
+        List<ColumnPath> columns = new ArrayList<>();
+        for (SchemaNode node : union.schema().root().children()) {
+            ColumnPath column = ColumnPath.of(node.name());
+            if (names.isEmpty() || selectsAny(names.get(), column)) {
+                columns.add(column);
+            }
+        }
+        return columns;
+    }
+
+    private static boolean selectsAny(Set<ColumnPath> names, ColumnPath column) {
+        for (ColumnPath projected : names) {
+            if (projected.isAtOrBelow(column)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Whether a file holds each column of the dataset schema, with the type of the dataset. */
+    private boolean holdsDatasetColumns(FileShape shape) {
+        if (union.uniform()) {
+            return true;
+        }
+        for (ColumnShape column : shape.columns()) {
+            if (!(column instanceof ColumnShape.Present)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
-     * The produce set for a file with projected synthetic columns: a {@link Projection.Column.Physical} passthrough for
-     * each physical column the read decodes, in the file's depth-first order, followed by a
-     * {@link Projection.Column.Constant} for each projected partition column.
+     * The produce set presenting one file in the dataset schema, column by column in the order of that schema. A
+     * projected column held by the file passes through, leaf by leaf. A narrower number is widened to the type of the
+     * dataset. A column missing from the file reads as null, with its type narrowed to the projected paths, unless the
+     * path of the file gives it a value. The projected synthetic partition columns follow, each the constant of the
+     * file or null.
      */
-    private SequencedSet<Projection.Column> produceSet(Projection projection, List<ConstantColumn> constants) {
+    private SequencedSet<Projection.Column> produceSet(
+            FileShape shape, Projection projection, Map<ColumnPath, Value> constants) {
+        Optional<Set<ColumnPath>> names = projectedNames(projection);
+        Map<String, List<ColumnPath>> leavesByColumn = presentedLeavesByColumn(shape.fileSchema(), names);
         SequencedSet<Projection.Column> columns = new LinkedHashSet<>();
-        for (ColumnPath leaf : presentedPhysicalColumns(projection)) {
-            columns.add(new Projection.Column.Physical(leaf, leaf));
+        for (ColumnShape column : shape.columns()) {
+            switch (column) {
+                case ColumnShape.Present(String columnName) -> addPassThroughs(leavesByColumn.get(columnName), columns);
+                case ColumnShape.Widened(String columnName, PrimitiveKind target) ->
+                    addPromoted(ColumnPath.of(columnName), target, names, columns);
+                case ColumnShape.Missing(String columnName, SchemaNode type) ->
+                    addMissing(ColumnPath.of(columnName), type, constants, names, columns);
+            }
         }
-        for (ConstantColumn constant : constants) {
-            columns.add(new Projection.Column.Constant(constant.path(), constant.value()));
+        for (SchemaNode.Primitive leaf : syntheticLeaves) {
+            addMissing(ColumnPath.of(leaf.name()), leaf, constants, names, columns);
         }
         return columns;
     }
 
     /**
-     * The physical leaf columns presented by the decoded batch for {@code projection}, in the file's depth-first order.
-     * A projected name selects the leaves at or below it: a group name such as {@code names} selects
-     * {@code names.primary} and the other leaves of the group.
+     * The physical leaf columns of a file presented for the projected names, grouped by top-level column. A projected
+     * name selects the leaves at or below it: a group name such as {@code names} selects {@code names.primary} and the
+     * other leaves of the group.
      */
-    private List<ColumnPath> presentedPhysicalColumns(Projection projection) {
-        List<ColumnPath> fileLeaves = fileSchema.leafColumns();
-        Optional<Set<ColumnPath>> names = projectedNames(projection);
-        if (names.isEmpty()) {
-            return fileLeaves;
-        }
-        Set<ColumnPath> kept = names.get();
-        List<ColumnPath> presented = new ArrayList<>();
-        for (ColumnPath leaf : fileLeaves) {
-            if (isAtOrBelowAny(leaf, kept)) {
-                presented.add(leaf);
+    private static Map<String, List<ColumnPath>> presentedLeavesByColumn(
+            ParquetSchema fileSchema, Optional<Set<ColumnPath>> names) {
+        Map<String, List<ColumnPath>> leavesByColumn = new HashMap<>();
+        for (ColumnPath leaf : fileSchema.leafColumns()) {
+            if (names.isEmpty() || isAtOrBelowAny(leaf, names.get())) {
+                leavesByColumn
+                        .computeIfAbsent(leaf.part(0), unused -> new ArrayList<>())
+                        .add(leaf);
             }
         }
-        return presented;
+        return leavesByColumn;
+    }
+
+    private static void addPassThroughs(List<ColumnPath> leaves, SequencedSet<Projection.Column> columns) {
+        if (leaves == null) {
+            return;
+        }
+        for (ColumnPath leaf : leaves) {
+            columns.add(new Projection.Column.Physical(leaf, leaf));
+        }
+    }
+
+    private static void addPromoted(
+            ColumnPath column,
+            PrimitiveKind target,
+            Optional<Set<ColumnPath>> names,
+            SequencedSet<Projection.Column> columns) {
+        if (isProjected(column, names)) {
+            columns.add(new Projection.Column.Promoted(column, column, target));
+        }
+    }
+
+    /**
+     * Adds a column without data in the file. It reads as the constant of the file when there is one, else as nulls.
+     */
+    private void addMissing(
+            ColumnPath column,
+            SchemaNode type,
+            Map<ColumnPath, Value> constants,
+            Optional<Set<ColumnPath>> names,
+            SequencedSet<Projection.Column> columns) {
+        Value constant = constants.get(column);
+        if (constant == null) {
+            addAbsent(column, type, names, columns);
+        } else if (isProjected(column, names)) {
+            columns.add(new Projection.Column.Constant(column, constant));
+        }
+    }
+
+    private void addAbsent(
+            ColumnPath column,
+            SchemaNode type,
+            Optional<Set<ColumnPath>> names,
+            SequencedSet<Projection.Column> columns) {
+        Optional<SchemaNode> projectedType = projectedType(column, type, names);
+        projectedType.ifPresent(node -> columns.add(new Projection.Column.Absent(column, node)));
+    }
+
+    /**
+     * The type of a top-level column narrowed to the projected paths at or below it, or empty when the projection
+     * selects nothing of it.
+     */
+    private Optional<SchemaNode> projectedType(ColumnPath column, SchemaNode type, Optional<Set<ColumnPath>> names) {
+        if (isProjected(column, names)) {
+            return Optional.of(type);
+        }
+        Set<ColumnPath> below = new HashSet<>();
+        for (ColumnPath projected : names.orElseThrow()) {
+            if (projected.isAtOrBelow(column)) {
+                below.add(projected);
+            }
+        }
+        if (below.isEmpty()) {
+            return Optional.empty();
+        }
+        ParquetSchema narrowed = union.schema().project(below);
+        return narrowed.find(column);
+    }
+
+    /** Whether the projection selects the whole of a top-level column. */
+    private static boolean isProjected(ColumnPath column, Optional<Set<ColumnPath>> names) {
+        return names.isEmpty() || names.get().contains(column);
     }
 
     private static boolean isAtOrBelowAny(ColumnPath leaf, Set<ColumnPath> names) {
-        for (ColumnPath name : names) {
-            if (leaf.isAtOrBelow(name)) {
+        for (ColumnPath projected : names) {
+            if (leaf.isAtOrBelow(projected)) {
                 return true;
             }
         }
@@ -519,66 +791,46 @@ public final class FilesetDataset implements GeoParquetDataset {
         };
     }
 
+    /**
+     * The predicate left for the file at {@code index}, after folding in its partition constants and its null columns.
+     * A column missing from the file holds only nulls, unless the path of the file gives it a value.
+     */
     private Predicate residualFor(int index, Predicate predicate) {
-        Map<String, String> filePartitions = perFilePartitions.get(index);
-        Map<ColumnPath, Value> constants = partitioning.constantMap(filePartitions);
-        return ConstantFolding.fold(predicate, constants, partitioning.nullColumns(filePartitions));
+        Map<ColumnPath, Value> constants = partitionConstants(index);
+        Set<ColumnPath> nulls = nullColumns(index, constants);
+        return ConstantFolding.fold(predicate, constants, nulls);
+    }
+
+    /** The partition constants of the file at {@code index} (see {@link HivePartitioning#constantMap}). */
+    private Map<ColumnPath, Value> partitionConstants(int index) {
+        Set<ColumnPath> missing = union.shapeOf(index).missingPaths();
+        return partitioning.constantMap(perFilePartitions.get(index), missing);
     }
 
     /**
-     * The projection of what a file physically holds: {@link Projection#ALL} unchanged, else the requested columns with
-     * this dataset's synthetic (path-only) ones removed.
+     * The paths holding only nulls in the file at {@code index}: its null partition columns, and its missing columns
+     * without a partition constant.
      */
-    private Projection physicalProjection(Projection projection) {
-        return switch (projection) {
-            case Projection.All _ -> Projection.ALL;
-            case Projection.Of(SequencedSet<Projection.Column> columns) -> withoutSyntheticColumns(projection, columns);
-        };
+    private Set<ColumnPath> nullColumns(int index, Map<ColumnPath, Value> constants) {
+        Set<ColumnPath> partitionNulls = partitioning.nullColumns(perFilePartitions.get(index));
+        Set<ColumnPath> missing = missingWithoutConstant(index, constants);
+        if (partitionNulls.isEmpty()) {
+            return missing;
+        }
+        Set<ColumnPath> nulls = new HashSet<>(missing);
+        nulls.addAll(partitionNulls);
+        return nulls;
     }
 
-    /**
-     * {@code projection} minus the columns naming a synthetic partition value, returned unchanged when it names none. A
-     * projection of nothing but synthetic columns leaves an empty physical set; the batch reader derives the row count
-     * from the decoded columns and would emit no rows. Project one cheap physical leaf instead, which enumerates every
-     * file row for the synthetic constants to be appended to.
-     */
-    private Projection withoutSyntheticColumns(Projection projection, SequencedSet<Projection.Column> columns) {
-        Set<ColumnPath> synthetic = partitioning.syntheticPaths();
-        SequencedSet<Projection.Column> physical = new LinkedHashSet<>();
-        for (Projection.Column column : columns) {
-            if (!synthetic.contains(column.name())) {
-                physical.add(column);
-            }
+    /** The paths missing from the file at {@code index}, without the key columns given a value by its path. */
+    private Set<ColumnPath> missingWithoutConstant(int index, Map<ColumnPath, Value> constants) {
+        Set<ColumnPath> missing = union.shapeOf(index).missingPaths();
+        if (Collections.disjoint(missing, constants.keySet())) {
+            return missing;
         }
-        if (physical.isEmpty()) {
-            return rowEnumerationProjection();
-        }
-        if (physical.size() == columns.size()) {
-            return projection;
-        }
-        return Projection.of(physical);
-    }
-
-    /** A projection of a single physical leaf, used to drive row enumeration when only synthetic columns are read. */
-    private Projection rowEnumerationProjection() {
-        return Projection.ofPhysical(List.of(fileSchema.leafColumns().get(0)));
-    }
-
-    /** The projected synthetic columns of this file as constant output columns. */
-    private List<ConstantColumn> projectedConstants(Projection projection, Map<String, String> filePartitions) {
-        List<ConstantColumn> all = partitioning.constantsFor(filePartitions);
-        Optional<Set<ColumnPath>> names = projectedNames(projection);
-        if (names.isEmpty()) {
-            return all;
-        }
-        Set<ColumnPath> kept = names.get();
-        List<ConstantColumn> result = new ArrayList<>();
-        for (ConstantColumn constant : all) {
-            if (kept.contains(constant.path())) {
-                result.add(constant);
-            }
-        }
-        return result;
+        Set<ColumnPath> withoutConstant = new HashSet<>(missing);
+        withoutConstant.removeAll(constants.keySet());
+        return withoutConstant;
     }
 
     @Override
@@ -593,6 +845,7 @@ public final class FilesetDataset implements GeoParquetDataset {
 
     private DatasetExplainPlan buildExplain(
             Predicate predicate, Projection projection, ReadOptions options, boolean analyze) {
+        requirePlainProjection(projection);
         FilePruner pruner = FilePruner.of(predicate, schema());
         List<FileExplain> files = new ArrayList<>(partitionStats.size());
         for (int index = 0; index < partitionStats.size(); index++) {
@@ -616,14 +869,42 @@ public final class FilesetDataset implements GeoParquetDataset {
         }
         Predicate residual = residualFor(index, predicate);
         if (residual.equals(Predicate.ALWAYS_FALSE)) {
-            return new FileExplain(location, Outcome.SKIP, "partition value excluded", recordCount, Optional.empty());
+            String reason = foldedAwayReason(index, predicate);
+            return new FileExplain(location, Outcome.SKIP, reason, recordCount, Optional.empty());
         }
-        Projection physical = physicalProjection(projection);
+        Query query = fileQuery(index, residual, projection);
         ParquetSource survivor = openFile(index);
-        ExplainPlan plan = analyze
-                ? survivor.explainAnalyze(residual, physical, options)
-                : survivor.explain(residual, physical, options);
+        ExplainPlan plan = analyze ? survivor.explainAnalyze(query, options) : survivor.explain(query, options);
         return new FileExplain(location, Outcome.KEEP, "kept", recordCount, Optional.of(plan));
+    }
+
+    /**
+     * Why no row of the file at {@code index} can match. The columns missing from the file are the reason when they
+     * alone fold the predicate to false. Otherwise a partition value of the file excludes it.
+     */
+    private String foldedAwayReason(int index, Predicate predicate) {
+        Set<ColumnPath> missingPaths = missingWithoutConstant(index, partitionConstants(index));
+        Predicate overMissingColumns = ConstantFolding.fold(predicate, Map.of(), missingPaths);
+        List<String> missing = missingColumnsNamedBy(predicate, missingPaths);
+        if (!overMissingColumns.equals(Predicate.ALWAYS_FALSE) || missing.isEmpty()) {
+            return "partition value excluded";
+        }
+        String quoted = "'" + String.join("', '", missing) + "'";
+        if (missing.size() == 1) {
+            return "column " + quoted + " is missing from the file";
+        }
+        return "columns " + quoted + " are missing from the file";
+    }
+
+    /** The top-level columns named by {@code predicate} with a path in {@code missingPaths}. */
+    private static List<String> missingColumnsNamedBy(Predicate predicate, Set<ColumnPath> missingPaths) {
+        Set<String> missing = new LinkedHashSet<>();
+        for (ColumnPath column : Predicate.columns(predicate)) {
+            if (missingPaths.contains(column)) {
+                missing.add(column.part(0));
+            }
+        }
+        return List.copyOf(missing);
     }
 
     /**

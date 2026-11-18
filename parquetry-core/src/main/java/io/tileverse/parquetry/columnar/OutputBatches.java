@@ -39,19 +39,23 @@ import io.tileverse.parquetry.schema.SchemaNode;
  *
  * <p>{@link #produce} reshapes a decoded batch into a {@link Projection.Of} produce set: each {@link Projection.Column}
  * passes a physical column through (renamed, reordered, or dropped), widens one to a broader primitive type, fills a
- * constant for every row, or adds an all-null column. {@link #select} narrows and reorders an already-produced batch to
- * a list of output names. Physical passthrough reuses the decoded vector zero-copy; closing the produced or selected
- * batch closes the base it was built from.
+ * constant for every row, or adds an all-null column of any type. {@link #select} narrows and reorders an
+ * already-produced batch to a list of output names. Physical passthrough reuses the decoded vector zero-copy; closing
+ * the produced or selected batch closes the base it was built from.
  *
  * <p>A {@link Projection.Column.Physical} column whose name equals its source is a pass-through. Its source may be a
  * leaf at any depth or a group. A pass-through keeps the structure of the source schema: the produced schema holds the
  * top-level node of the source, narrowed to the pass-through sources below it, and the produced batch holds the entries
  * of the base batch for the paths of that node, as assembled by the read. A nested column therefore keeps its wrapper
- * vector and its visible leaves. The other columns are top-level leaves.
+ * vector and its visible leaves.
  *
- * <p>The produced schema is name-addressed, not field-id-addressed, hence produced top-level columns get a fresh
- * synthetic field id (its position in the produce/select order). Two columns sourced from one physical column therefore
- * stay distinct. Duplicate names are rejected.
+ * <p>A {@link Projection.Column.Absent} column is a top-level node with the type given to it: a leaf or a group. Its
+ * entries in the produced batch have the shape of a decoded column of that type, with null rows. The other columns are
+ * top-level leaves.
+ *
+ * <p>The produced schema is name-addressed, not field-id-addressed, hence produced top-level columns get fresh
+ * synthetic field ids (their positions in the produce/select order). Two columns sourced from one physical column
+ * therefore stay distinct. Duplicate names are rejected.
  */
 public final class OutputBatches {
 
@@ -74,8 +78,8 @@ public final class OutputBatches {
                     rejectDuplicateName(topLevelByName.put(name, node) != null, column.name());
                 }
             } else {
-                SchemaNode.Primitive leaf = leafFor(column, sourceSchema, fieldId);
-                rejectDuplicateName(topLevelByName.put(leaf.name(), leaf) != null, column.name());
+                SchemaNode node = nodeFor(column, sourceSchema, fieldId);
+                rejectDuplicateName(topLevelByName.put(node.name(), node) != null, column.name());
             }
         }
         return schemaFrom(sourceSchema, List.copyOf(topLevelByName.values()));
@@ -103,7 +107,7 @@ public final class OutputBatches {
             if (isPassThrough(column)) {
                 passThroughNames.add(ColumnPath.of(topLevelName(column.name())));
             } else {
-                byName.put(column.name(), vectorFor(column, base));
+                putProducedEntries(column, base, byName);
             }
         }
         for (ColumnPath name : passThroughNames) {
@@ -255,18 +259,28 @@ public final class OutputBatches {
         return vector;
     }
 
-    private static ColumnVector vectorFor(Projection.Column column, ParquetRecordBatch base) {
-        return switch (column) {
+    /**
+     * Puts the entries of a column other than a pass-through: one vector under its name, or, for an absent column of a
+     * group type, the entries at and below its name.
+     */
+    private static void putProducedEntries(
+            Projection.Column column, ParquetRecordBatch base, Map<ColumnPath, ColumnVector> entries) {
+        ColumnPath name = column.name();
+        int rowCount = base.rowCount();
+        switch (column) {
             case Projection.Column.Physical(ColumnPath _, ColumnPath source) ->
-                base.columns().get(source);
+                entries.put(name, base.columns().get(source));
             case Projection.Column.Promoted(ColumnPath _, ColumnPath source, PrimitiveKind target) ->
-                VectorWidening.widen(base.columns().get(source), target);
-            case Projection.Column.Constant(ColumnPath _, Value value) -> ConstantVectors.of(value, base.rowCount());
-            case Projection.Column.Null(ColumnPath _, Value typeOf) -> ConstantVectors.ofNull(typeOf, base.rowCount());
-            case Projection.Column.RowPosition(ColumnPath name, long _) -> synthesizedVector(name, base);
-            case Projection.Column.Coalesce(ColumnPath name, ColumnPath _, Projection.Column.Coalesce.Fallback _) ->
-                synthesizedVector(name, base);
-        };
+                entries.put(name, VectorWidening.widen(base.columns().get(source), target));
+            case Projection.Column.Constant(ColumnPath _, Value value) ->
+                entries.put(name, ConstantVectors.of(value, rowCount));
+            case Projection.Column.Null(ColumnPath _, Value typeOf) ->
+                entries.put(name, ConstantVectors.ofNull(typeOf, rowCount));
+            case Projection.Column.Absent(ColumnPath _, SchemaNode type) ->
+                entries.putAll(ConstantVectors.ofNull(name, type, rowCount));
+            case Projection.Column.RowPosition _, Projection.Column.Coalesce _ ->
+                entries.put(name, synthesizedVector(name, base));
+        }
     }
 
     private static ColumnVector synthesizedVector(ColumnPath name, ParquetRecordBatch base) {
@@ -277,7 +291,7 @@ public final class OutputBatches {
         return synthesized;
     }
 
-    private static SchemaNode.Primitive leafFor(Projection.Column column, ParquetSchema sourceSchema, int fieldId) {
+    private static SchemaNode nodeFor(Projection.Column column, ParquetSchema sourceSchema, int fieldId) {
         return switch (column) {
             case Projection.Column.Physical(ColumnPath name, ColumnPath source) ->
                 renamed(sourceLeaf(sourceSchema, source), name.name(), fieldId);
@@ -287,10 +301,22 @@ public final class OutputBatches {
                 ConstantLeaves.primitiveFor(name.name(), value, fieldId);
             case Projection.Column.Null(ColumnPath name, Value typeOf) ->
                 ConstantLeaves.primitiveFor(name.name(), typeOf, fieldId);
+            case Projection.Column.Absent(ColumnPath name, SchemaNode type) -> absentNode(name.name(), type, fieldId);
             case Projection.Column.RowPosition(ColumnPath name, long _) -> rowPositionLeaf(name.name(), fieldId);
             // The coalesced column is a never-null INT64: the fallback fills every cell the source leaves null.
             case Projection.Column.Coalesce(ColumnPath name, ColumnPath _, Projection.Column.Coalesce.Fallback _) ->
                 rowPositionLeaf(name.name(), fieldId);
+        };
+    }
+
+    /** The node of an absent column: {@code type} under the column name, optional at the top. */
+    private static SchemaNode absentNode(String outputName, SchemaNode type, int fieldId) {
+        return switch (type) {
+            case SchemaNode.Primitive leaf ->
+                new SchemaNode.Primitive(
+                        outputName, Repetition.OPTIONAL, leaf.kind(), leaf.typeLength(), leaf.logicalType(), fieldId);
+            case SchemaNode.Group group ->
+                new SchemaNode.Group(outputName, Repetition.OPTIONAL, group.children(), group.logicalType(), fieldId);
         };
     }
 

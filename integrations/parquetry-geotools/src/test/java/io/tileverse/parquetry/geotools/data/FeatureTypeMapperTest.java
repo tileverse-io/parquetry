@@ -75,13 +75,13 @@ class FeatureTypeMapperTest {
 
     @Test
     void autoDetectsIdColumnAsFeatureId() {
-        Optional<AttributeMapping> fid = FeatureTypeMapper.resolveFidAttribute("t", null, attributes());
+        Optional<AttributeMapping> fid = FeatureTypeMapper.resolveFidAttribute("t", null, attributes(), Map.of());
         assertThat(fid).map(AttributeMapping::name).hasValue("id");
     }
 
     @Test
     void configuredColumnOverridesAutoDetection() {
-        Optional<AttributeMapping> fid = FeatureTypeMapper.resolveFidAttribute("t", "name", attributes());
+        Optional<AttributeMapping> fid = FeatureTypeMapper.resolveFidAttribute("t", "name", attributes(), Map.of());
         assertThat(fid).map(AttributeMapping::name).hasValue("name");
     }
 
@@ -90,13 +90,30 @@ class FeatureTypeMapperTest {
         List<AttributeMapping> noId = List.of(
                 new AttributeMapping("geom", ColumnPath.of("geometry"), true, Point.class),
                 new AttributeMapping("name", ColumnPath.of("name"), false, String.class));
-        assertThat(FeatureTypeMapper.resolveFidAttribute("t", null, noId)).isEmpty();
+        assertThat(FeatureTypeMapper.resolveFidAttribute("t", null, noId, Map.of()))
+                .isEmpty();
+    }
+
+    @Test
+    void idNullInSomeFiles() {
+        Map<ColumnPath, String> nullInSomeFiles = Map.of(ColumnPath.of("id"), "b.parquet");
+        assertThat(FeatureTypeMapper.resolveFidAttribute("t", null, attributes(), nullInSomeFiles))
+                .isEmpty();
+    }
+
+    @Test
+    void fidNullInSomeFiles() {
+        List<AttributeMapping> attributes = attributes();
+        Map<ColumnPath, String> nullInSomeFiles = Map.of(ColumnPath.of("name"), "b.parquet");
+        assertThatThrownBy(() -> FeatureTypeMapper.resolveFidAttribute("t", "name", attributes, nullInSomeFiles))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("feature id column 'name' is null in 'b.parquet' of feature type 't'");
     }
 
     @Test
     void configuredMissingColumnIsRejected() {
         List<AttributeMapping> attributes = attributes();
-        assertThatThrownBy(() -> FeatureTypeMapper.resolveFidAttribute("t", "nope", attributes))
+        assertThatThrownBy(() -> FeatureTypeMapper.resolveFidAttribute("t", "nope", attributes, Map.of()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("nope");
     }
@@ -104,14 +121,14 @@ class FeatureTypeMapperTest {
     @Test
     void configuredGeometryColumnIsRejected() {
         List<AttributeMapping> attributes = attributes();
-        assertThatThrownBy(() -> FeatureTypeMapper.resolveFidAttribute("t", "geom", attributes))
+        assertThatThrownBy(() -> FeatureTypeMapper.resolveFidAttribute("t", "geom", attributes, Map.of()))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
     void configuredBinaryColumnIsRejected() {
         List<AttributeMapping> attributes = attributes();
-        assertThatThrownBy(() -> FeatureTypeMapper.resolveFidAttribute("t", "blob", attributes))
+        assertThatThrownBy(() -> FeatureTypeMapper.resolveFidAttribute("t", "blob", attributes, Map.of()))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -176,7 +193,7 @@ class FeatureTypeMapperTest {
     void scalarMappingRecordsThePhysicalKind() {
         ParquetSchema schema = schemaWithDecimalAmount();
 
-        FeatureTypeMapper.Mapping mapping = FeatureTypeMapper.map("t", null, schema, Optional.empty(), null);
+        FeatureTypeMapper.Mapping mapping = FeatureTypeMapper.map("t", null, schema, Optional.empty(), null, Map.of());
 
         AttributeMapping amount = attribute(mapping, "amount");
         assertThat(amount.binding()).isEqualTo(BigDecimal.class);
@@ -206,14 +223,16 @@ class FeatureTypeMapperTest {
 
     @Test
     void autoDetectsUuidIdColumnAsFeatureId() {
-        Optional<AttributeMapping> fid = FeatureTypeMapper.resolveFidAttribute("t", null, attributesWithUuidId());
+        Optional<AttributeMapping> fid =
+                FeatureTypeMapper.resolveFidAttribute("t", null, attributesWithUuidId(), Map.of());
         assertThat(fid).map(AttributeMapping::name).hasValue("id");
     }
 
     @Test
     @SuppressWarnings({"unchecked", "rawtypes"})
     void configuredUuidColumnIsAcceptedAsFeatureId() {
-        Optional<AttributeMapping> fid = FeatureTypeMapper.resolveFidAttribute("t", "id", attributesWithUuidId());
+        Optional<AttributeMapping> fid =
+                FeatureTypeMapper.resolveFidAttribute("t", "id", attributesWithUuidId(), Map.of());
         assertThat(fid).map(AttributeMapping::binding).isPresent().hasValue((Class) UUID.class);
     }
 
@@ -235,7 +254,8 @@ class FeatureTypeMapperTest {
             ParquetSource ds = ParquetSource.open(src);
             Optional<GeoParquetMetadata> geo =
                     Optional.of(GeoParquetMetadata.parse(ds.keyValueMetadata().get("geo")));
-            FeatureTypeMapper.Mapping mapping = FeatureTypeMapper.map("example", null, ds.schema(), geo, null);
+            FeatureTypeMapper.Mapping mapping =
+                    FeatureTypeMapper.map("example", null, ds.schema(), geo, null, Map.of());
             SimpleFeatureType ft = mapping.featureType();
 
             GeometryDescriptor geom = ft.getGeometryDescriptor();
@@ -314,7 +334,7 @@ class FeatureTypeMapperTest {
         NestedFixtures.writeSample(file);
         try (FilesetCatalog catalog = NestedFixtures.openCatalog(file)) {
             GeoParquetDataset dataset = (GeoParquetDataset) catalog.dataset("nested");
-            return FeatureTypeMapper.map("nested", null, dataset.schema(), dataset.geoMetadata(), null);
+            return FeatureTypeMapper.map("nested", null, dataset.schema(), dataset.geoMetadata(), null, Map.of());
         }
     }
 
@@ -333,8 +353,8 @@ class FeatureTypeMapperTest {
                 "geometry_types":[],"covering":{"bbox":{"xmin":["geom_bbox","xmin"],"ymin":["geom_bbox","ymin"],\
                 "xmax":["geom_bbox","xmax"],"ymax":["geom_bbox","ymax"]}}}}}""";
 
-        FeatureTypeMapper.Mapping mapping =
-                FeatureTypeMapper.map("countries", null, schema, Optional.of(GeoParquetMetadata.parse(geoJson)), null);
+        FeatureTypeMapper.Mapping mapping = FeatureTypeMapper.map(
+                "countries", null, schema, Optional.of(GeoParquetMetadata.parse(geoJson)), null, Map.of());
 
         assertThat(attributeNames(mapping))
                 .contains("geom", "name")
@@ -350,8 +370,8 @@ class FeatureTypeMapperTest {
                 {"version":"1.0.0","primary_column":"geom","columns":{"geom":{"encoding":"WKB",\
                 "geometry_types":[]}}}""";
 
-        FeatureTypeMapper.Mapping mapping =
-                FeatureTypeMapper.map("buildings", null, schema, Optional.of(GeoParquetMetadata.parse(geoJson)), null);
+        FeatureTypeMapper.Mapping mapping = FeatureTypeMapper.map(
+                "buildings", null, schema, Optional.of(GeoParquetMetadata.parse(geoJson)), null, Map.of());
 
         assertThat(attributeNames(mapping)).contains("geom", "name").doesNotContain("bbox");
     }
@@ -366,7 +386,8 @@ class FeatureTypeMapperTest {
     void resolvesNativeAuthorityCodeCrsToEpsg() throws Exception {
         ParquetSchema schema = schemaWithNativeGeometryCrs(new ParquetCrs.AuthorityCode("EPSG", "3857"));
 
-        FeatureTypeMapper.Mapping mapping = FeatureTypeMapper.map("native", null, schema, Optional.empty(), null);
+        FeatureTypeMapper.Mapping mapping =
+                FeatureTypeMapper.map("native", null, schema, Optional.empty(), null, Map.of());
         org.geotools.api.referencing.crs.CoordinateReferenceSystem crs =
                 mapping.featureType().getCoordinateReferenceSystem();
 
@@ -380,7 +401,8 @@ class FeatureTypeMapperTest {
     void nativeGeometryWithoutCrsIsCrs84() {
         ParquetSchema schema = schemaWithNativeGeometry(Optional.empty());
 
-        FeatureTypeMapper.Mapping mapping = FeatureTypeMapper.map("native", null, schema, Optional.empty(), null);
+        FeatureTypeMapper.Mapping mapping =
+                FeatureTypeMapper.map("native", null, schema, Optional.empty(), null, Map.of());
         org.geotools.api.referencing.crs.CoordinateReferenceSystem crs =
                 mapping.featureType().getCoordinateReferenceSystem();
 

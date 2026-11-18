@@ -166,10 +166,10 @@ public sealed interface ParquetSource extends io.tileverse.parquetry.dataset.Par
      * via the output mapping before pushing it down, then shapes each surviving batch into the output order.
      *
      * <p>Only {@link Projection.Column.Physical} and {@link Projection.Column.Promoted} contribute to that mapping;
-     * {@link Projection.Column.Constant} and {@link Projection.Column.Null} have no physical source. The contract is
-     * therefore that predicate leaves over injected (constant or null) columns are already folded out by the caller
-     * before the {@link Query} is built; a predicate leaf naming an injected column would lower to a physical name the
-     * file does not have and the pushdown would reject it.
+     * {@link Projection.Column.Constant}, {@link Projection.Column.Null} and {@link Projection.Column.Absent} have no
+     * physical source. The contract is therefore that predicate leaves over injected (constant or null) columns are
+     * already folded out by the caller before the {@link Query} is built; a predicate leaf naming an injected column
+     * would lower to a physical name absent from the file, and the pushdown would reject it.
      */
     @MustBeClosed
     default Stream<ParquetRecordBatch> readBatches(Query query, ReadOptions options) {
@@ -216,6 +216,7 @@ public sealed interface ParquetSource extends io.tileverse.parquetry.dataset.Par
                 mapping.put(name, source);
             case Projection.Column.Constant _,
                     Projection.Column.Null _,
+                    Projection.Column.Absent _,
                     Projection.Column.RowPosition _,
                     Projection.Column.Coalesce _ -> {
                 /* injected or coalesced column presents no physical source to lower a predicate through */

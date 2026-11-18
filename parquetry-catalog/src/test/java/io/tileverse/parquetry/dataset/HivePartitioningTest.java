@@ -45,12 +45,18 @@ class HivePartitioningTest {
         SchemaNode.Primitive year = new SchemaNode.Primitive(
                 "year", Repetition.OPTIONAL, PrimitiveKind.INT32, OptionalInt.empty(), Optional.empty(), 1);
         SchemaNode.Primitive city = new SchemaNode.Primitive(
-                "city", Repetition.OPTIONAL, PrimitiveKind.BYTE_ARRAY, OptionalInt.empty(), Optional.empty(), 2);
+                "city",
+                Repetition.OPTIONAL,
+                PrimitiveKind.BYTE_ARRAY,
+                OptionalInt.empty(),
+                Optional.of(new LogicalType.StringType()),
+                2);
         SchemaNode.Group root =
                 new SchemaNode.Group("root", Repetition.REQUIRED, List.of(year, city), Optional.empty(), 0);
         return new ParquetSchema(root);
     }
 
+    // The file may store nulls in a key column: the statistic of its path value states no null count.
     @Test
     void bindsPhysicalKeysAndBuildsExactStats() {
         HivePartitioning binding =
@@ -62,16 +68,35 @@ class HivePartitioningTest {
                         new ColumnStatistics(
                                 Optional.of(new Value.IntVal(2024)),
                                 Optional.of(new Value.IntVal(2024)),
-                                OptionalLong.of(0),
+                                OptionalLong.empty(),
                                 OptionalLong.of(100)))
                 .containsEntry(
                         ColumnPath.of("city"),
                         new ColumnStatistics(
                                 Optional.of(new Value.StringVal("rome")),
                                 Optional.of(new Value.StringVal("rome")),
-                                OptionalLong.of(0),
+                                OptionalLong.empty(),
                                 OptionalLong.of(100)));
         assertThat(stats.recordCount()).isEqualTo(100L);
+    }
+
+    // The path value 12 parses as the integer 12, and the file stores the decimal 12.00 as 1200.
+    @Test
+    void decimalKeyGivesNoStats() {
+        SchemaNode.Primitive price = new SchemaNode.Primitive(
+                "price",
+                Repetition.OPTIONAL,
+                PrimitiveKind.INT32,
+                OptionalInt.empty(),
+                Optional.of(new LogicalType.Decimal(2, 9)),
+                1);
+        ParquetSchema schema = new ParquetSchema(
+                new SchemaNode.Group("root", Repetition.REQUIRED, List.of(price), Optional.empty(), 0));
+        HivePartitioning binding = HivePartitioning.bind(List.of(Map.of("price", "12")), schema);
+
+        FileStats stats = binding.fileStats(Map.of("price", "12"), 10L);
+
+        assertThat(stats.columns()).doesNotContainKey(ColumnPath.of("price"));
     }
 
     @Test
@@ -124,7 +149,10 @@ class HivePartitioningTest {
                 .containsEntry(
                         ColumnPath.of("dt"),
                         new ColumnStatistics(
-                                Optional.of(expected), Optional.of(expected), OptionalLong.of(0), OptionalLong.of(7)));
+                                Optional.of(expected),
+                                Optional.of(expected),
+                                OptionalLong.empty(),
+                                OptionalLong.of(7)));
     }
 
     @Test
@@ -170,12 +198,15 @@ class HivePartitioningTest {
     }
 
     @Test
-    void syntheticHiveNullSentinelIsRejected() {
-        List<Map<String, String>> partitions = List.of(Map.of("dt", "__HIVE_DEFAULT_PARTITION__"));
-        ParquetSchema schema = schemaWithoutDtColumn();
-        assertThatThrownBy(() -> HivePartitioning.bind(partitions, schema))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("__HIVE_DEFAULT_PARTITION__");
+    void syntheticNullSentinelIsNull() {
+        Map<String, String> nullPartition = Map.of("dt", "__HIVE_DEFAULT_PARTITION__");
+        HivePartitioning binding = HivePartitioning.bind(List.of(nullPartition), schemaWithoutDtColumn());
+        ColumnStatistics onlyNulls =
+                new ColumnStatistics(Optional.empty(), Optional.empty(), OptionalLong.of(3), OptionalLong.of(3));
+
+        assertThat(binding.nullColumns(nullPartition)).containsExactly(ColumnPath.of("dt"));
+        assertThat(binding.constantsFor(nullPartition)).isEmpty();
+        assertThat(binding.fileStats(nullPartition, 3L).columns()).containsEntry(ColumnPath.of("dt"), onlyNulls);
     }
 
     @Test

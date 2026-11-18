@@ -19,6 +19,7 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -31,7 +32,8 @@ import io.tileverse.parquetry.schema.ParquetSchemaException;
 /**
  * Replaces predicate leaves on synthesized (constant) columns with their truth value for one file, then simplifies the
  * boolean tree. A synthesized column holds the same value in every row of a file, which makes a leaf on it a constant
- * true or false; the engine then never validates or filters a column it cannot see.
+ * true or false; the engine then never validates or filters a column it cannot see. A leaf on a null column folds to
+ * the result given by the record-level evaluator for a null cell, spatial and quantified leaves included.
  */
 public final class ConstantFolding {
 
@@ -44,7 +46,8 @@ public final class ConstantFolding {
      *
      * @param constants synthesized column path -&gt; its constant value for this file
      * @param nulls synthesized columns whose value is null for this file, such as a column added to an Iceberg table
-     *     after the file was written
+     *     after the file was written, or a column missing from one file of a dataset. A missing group lists its own
+     *     path and the paths of its leaves.
      * @throws ParquetSchemaException when a literal has no order against the constant of its column, such as a string
      *     against a number
      */
@@ -52,13 +55,13 @@ public final class ConstantFolding {
         return foldNormalized(PredicateNormalizer.normalize(predicate), constants, nulls);
     }
 
-    @SuppressWarnings("java:S6878") // comparison arms reuse the whole leaf value, not just its components
+    @SuppressWarnings("java:S6878") // comparison and geometry arms reuse the whole leaf value, not just its components
     private static Predicate foldNormalized(
             Predicate predicate, Map<ColumnPath, Value> constants, Set<ColumnPath> nulls) {
         return switch (predicate) {
             case Predicate.And(List<Predicate> children) -> foldAnd(children, constants, nulls);
             case Predicate.Or(List<Predicate> children) -> foldOr(children, constants, nulls);
-            case Predicate.Not(Predicate child) -> negate(foldNormalized(child, constants, nulls));
+            case Predicate.Not(Predicate child) -> foldNot(child, constants, nulls);
             case Predicate.Eq leaf -> foldLeaf(leaf, leaf.col(), constants, nulls, ComparisonOperator.EQ);
             case Predicate.NotEq leaf -> foldLeaf(leaf, leaf.col(), constants, nulls, ComparisonOperator.NOT_EQ);
             case Predicate.Lt leaf -> foldLeaf(leaf, leaf.col(), constants, nulls, ComparisonOperator.LT);
@@ -68,8 +71,55 @@ public final class ConstantFolding {
             case Predicate.In in -> foldIn(in, constants, nulls);
             case Predicate.IsNull isNull -> foldIsNull(isNull.col(), constants, nulls, true);
             case Predicate.IsNotNull isNotNull -> foldIsNull(isNotNull.col(), constants, nulls, false);
+            case Predicate.Spatial spatial -> foldGeometryLeaf(spatial, nulls);
+            case Predicate.GeometryFilterPredicate geometry -> foldGeometryLeaf(geometry, nulls);
+            case Predicate.Quantified quantified -> foldQuantified(quantified, nulls);
             default -> predicate;
         };
+    }
+
+    /**
+     * A null geometry has no spatial truth value: the record level drops it from a spatial leaf and from the negation
+     * of that leaf alike. Other negations fold their child and flip the result.
+     */
+    private static Predicate foldNot(Predicate child, Map<ColumnPath, Value> constants, Set<ColumnPath> nulls) {
+        if (isGeometryLeafOverNull(child, nulls)) {
+            return Predicate.ALWAYS_FALSE;
+        }
+        return negate(foldNormalized(child, constants, nulls));
+    }
+
+    private static Predicate foldGeometryLeaf(Predicate leaf, Set<ColumnPath> nulls) {
+        if (isGeometryLeafOverNull(leaf, nulls)) {
+            return Predicate.ALWAYS_FALSE;
+        }
+        return leaf;
+    }
+
+    private static boolean isGeometryLeafOverNull(Predicate predicate, Set<ColumnPath> nulls) {
+        Optional<ColumnPath> geometryColumn = geometryColumnOf(predicate);
+        return geometryColumn.isPresent() && nulls.contains(geometryColumn.orElseThrow());
+    }
+
+    /** The geometry column of a spatial leaf or of a geometry filter leaf, empty for another predicate. */
+    private static Optional<ColumnPath> geometryColumnOf(Predicate predicate) {
+        return switch (predicate) {
+            case Predicate.Spatial spatial -> Optional.of(spatial.col());
+            case Predicate.GeometryFilterPredicate(GeometryFilter<?> filter) -> Optional.of(filter.column());
+            default -> Optional.empty();
+        };
+    }
+
+    /**
+     * A null list or map has no elements. The record level then finds no element matching {@code ANY} or {@code ONE},
+     * and each of the zero elements matching {@code ALL}.
+     */
+    private static Predicate foldQuantified(Predicate.Quantified quantified, Set<ColumnPath> nulls) {
+        Set<ColumnPath> elementColumns = Predicate.columns(quantified.leaf());
+        if (elementColumns.isEmpty() || !nulls.containsAll(elementColumns)) {
+            return quantified;
+        }
+        return quantified.match() == MatchAction.ALL ? Predicate.ALWAYS_TRUE : Predicate.ALWAYS_FALSE;
     }
 
     private static Predicate foldLeaf(

@@ -55,7 +55,7 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
     public static final Param LAYER_GROUPING = new Param(
             "layer-grouping",
             String.class,
-            "Layer grouping for a directory URI: 'merged' reads all files as one layer (files must share a schema);"
+            "Layer grouping for a directory URI: 'merged' reads all files as one layer, with the columns of all files;"
                     + " 'file' publishes each top-level .parquet file as its own layer;"
                     + " 'partition' publishes one layer per Hive partition (see 'partition-depth'). Absent means 'merged'.",
             false,
@@ -81,6 +81,12 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
     private static final String BRACES = "{}";
 
     private static final String UNSUPPORTED_GLOB_CHARACTERS = "?[]{}";
+
+    private static final String MERGED_HINT = "; to publish each file as its own layer, set 'layer-grouping' to 'file'";
+
+    private static final String PARTITION_HINT =
+            "; a deeper 'partition-depth', or a store with 'layer-grouping=file' at the folder of these files,"
+                    + " publishes them as separate layers";
 
     // Deliberately "Parquet", not "GeoParquet": the store reads any Parquet file (geo is first class but optional),
     // and GeoServer resolves a saved store's factory by display name, where the deprecated DuckDB-based geoparquet
@@ -264,13 +270,14 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
      * store work over HTTP and with a GET-only credential. In {@code merged} and {@code file} modes it is one layer and
      * ignores the layer grouping. A directory or glob URI lists its container: {@code merged} resolves the matched
      * files into one dataset, {@code file} lists the top level only and publishes one dataset per file.
-     * {@code partition} publishes one dataset per Hive partition, for a single file as for a listing.
+     * {@code partition} publishes one dataset per Hive partition, for a single file as for a listing. The groupings
+     * merging several files into a layer add a hint to a schema failure (see {@link SchemaHintCatalog}).
      */
     private static DatasetCatalog openCatalog(
             URI datasetUri, LayerGrouping layerGrouping, OptionalInt partitionDepth, Properties storageProps) {
         if (layerGrouping == LayerGrouping.PARTITION) {
             FileSource partitioned = partitionSource(datasetUri, storageProps);
-            return FilesetCatalog.openPerPartition(partitioned, partitionDepth);
+            return new SchemaHintCatalog(FilesetCatalog.openPerPartition(partitioned, partitionDepth), PARTITION_HINT);
         }
         if (isSingleFileUri(datasetUri)) {
             FileSource object = FileSource.openObject(datasetUri, storageProps);
@@ -282,7 +289,7 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
             return FilesetCatalog.openPerFile(topLevel);
         }
         FileSource merged = listingSource(datasetUri, storageProps);
-        return new MergedGroupingCatalog(FilesetCatalog.open(merged, CatalogOptions.defaults()));
+        return new SchemaHintCatalog(FilesetCatalog.open(merged, CatalogOptions.defaults()), MERGED_HINT);
     }
 
     private static FileSource partitionSource(URI datasetUri, Properties storageProps) {
@@ -299,11 +306,12 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
     }
 
     /**
-     * The merged-grouping catalog as the store presents it: a schema mismatch between the merged files is reported with
-     * the store parameter that resolves it. The mismatch reaches the user at first layer access, where nothing else
-     * points back to the {@code layer-grouping} choice; the engine cannot name a GeoTools parameter, the store can.
+     * A catalog of layers merging several files, as the store presents it: a schema failure between the merged files is
+     * reported with {@code hint}, a pointer to the store parameters for publishing these files as separate layers. The
+     * failure reaches the user at first layer access, where nothing else points back to the grouping parameters. The
+     * engine cannot name a GeoTools parameter, the store can.
      */
-    private record MergedGroupingCatalog(DatasetCatalog delegate) implements DatasetCatalog {
+    private record SchemaHintCatalog(DatasetCatalog delegate, String hint) implements DatasetCatalog {
 
         @Override
         public CatalogCapabilities capabilities() {
@@ -320,10 +328,7 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
             try {
                 return delegate.dataset(name);
             } catch (ParquetSchemaException mismatch) {
-                throw new ParquetSchemaException(
-                        mismatch.getMessage()
-                                + "; to publish each file as its own layer, set the 'layer-grouping' parameter to 'file'",
-                        mismatch);
+                throw new ParquetSchemaException(mismatch.getMessage() + hint, mismatch);
             }
         }
 

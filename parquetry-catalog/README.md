@@ -15,7 +15,7 @@ module's SPI.
   what the connection can do; `FilesetCatalog` is the pure-parquet implementation.
 - **`io.tileverse.parquetry.dataset`** - the queryable view. `ParquetDataset` is the per-dataset facade;
   `GeoParquetDataset extends ParquetDataset` adds `geoMetadata()` for GeoParquet-backed datasets; `DatasetCapabilities`
-  describes one dataset; `ParquetSource` reads 1..N same-schema files as one stream above the core `ParquetFileReader`.
+  describes one dataset; `ParquetSource` reads one Parquet file above the core `ParquetFileReader`.
 
 ## The SPI
 
@@ -78,22 +78,24 @@ defaults are safe-false, and `require*` guards turn an unsupported request into 
 
 ## Implementations
 
-- **`FilesetCatalog`** (pure-parquet, in this module) - resolves exactly one merged dataset from a `FileSource`,
-  whether that source is a single file, a glob or directory of same-schema files, or a Hive-partitioned tree. All
-  matched files must agree on schema by equality. It opens every file eagerly and owns the byte sources; `close()`
-  releases them and the `FileSource`.
+- **`FilesetCatalog`** (pure-parquet, in this module) - resolves datasets from a `FileSource`, whether that source
+  is a single file, a glob or directory of files, or a Hive-partitioned tree. The schema of a dataset is the union of
+  the top-level columns of its files, matched by exact name; the `FilesetCatalog` javadoc gives the rules. It reads
+  the footers of a dataset at its first resolution and owns the byte sources; `close()` releases them and the
+  `FileSource`.
 - **External backends** implement `DatasetCatalog` directly. The Iceberg backend (`parquetry-iceberg`) resolves a table
   from its metadata, follows the pinned snapshot through the manifests, and prunes data files by their manifest bounds.
 
 ## Discovery: how a listing becomes a dataset
 
-The listing (a glob or directory) is the discovery mechanism: all listed files form one merged dataset and must agree
-on schema by equality. Hive `key=value/...` path segments are a physical-column **pruning** aid, never a dataset
-discriminator: the whole tree is one dataset. `HivePartitionResolver.partitionValues(relativePath)` parses a file's
-`key=value` segments (`theme=buildings/type=building/...`) into an ordered map, and each partition value becomes an
-exact `min == max` file statistic on its column, fed to the engine's `FilePruner` to skip files that cannot match. A
-partition key whose column is absent from the files (a path-only key) is rejected at open with an
-`IllegalStateException`. A file with no `key=value` segments has no partitions.
+The listing (a glob or directory) is the discovery mechanism: all listed files form one merged dataset, with the union
+of their columns. In `FilesetCatalog.open`, Hive `key=value/...` path segments are a **pruning** aid: the whole tree
+is one dataset. `FilesetCatalog.openPerPartition` publishes one dataset per Hive partition instead.
+`HivePartitionResolver.partitionValues(relativePath)` parses a file's `key=value` segments
+(`theme=buildings/type=building/...`) into an ordered map, and each partition value becomes an exact `min == max` file
+statistic on its column, fed to the engine's `FilePruner` to skip files that cannot match. A partition key whose column
+is absent from the files (a path-only key) becomes a column of the dataset. A file with no `key=value` segments has no
+partitions.
 
 ## Reading a dataset
 

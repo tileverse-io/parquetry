@@ -42,7 +42,7 @@ source.
 | `geoparquet` | yes      | URI of a GeoParquet file (local path, `s3://`, `gs://`, `https://`, ... per the tileverse storage backends). Its presence is what selects this factory. |
 | `namespace`  | no       | Feature type namespace |
 | `fid`       | no       | Column to use as the feature id (see [Feature ids](#feature-ids)) |
-| `layer-grouping` | no  | For a directory URI: `merged` (default) reads all files as one layer (files must share a schema); `file` publishes each top-level `.parquet` file as its own layer |
+| `layer-grouping` | no  | For a directory URI: `merged` (default) reads all files as one layer; `file` publishes each top-level `.parquet` file as its own layer; `partition` publishes one layer per Hive partition (see [Directories and layers](#directories-and-layers)) |
 
 ```java
 Map<String, Object> params = Map.of("geoparquet", "s3://bucket/roads.parquet");
@@ -55,15 +55,13 @@ SimpleFeatureSource roads = store.getFeatureSource(store.getTypeNames()[0]);
 A directory (or glob) URI resolves through the `layer-grouping` parameter:
 
 - `merged` (default) - the matched files, at any depth, form one layer. A
-  Hive-partitioned tree is one layer too. The files must share a schema by
-  equality.
+  Hive-partitioned tree is one layer too.
 - `file` - each top-level `.parquet` file in the directory is its own layer,
-  named by its file name without the extension. Files need not share a schema
-  (e.g. a directory of Natural Earth themes, one file per theme). The listing
+  named by its file name without the extension (e.g. a directory of Natural
+  Earth themes, one file per theme). The listing
   never recurses and drops any glob in the URI. A Hive-partitioned tree has no
   top-level files and fails with "no files found".
-- `partition` - each Hive partition is its own layer. The files of a
-  partition must share a schema by equality.
+- `partition` - each Hive partition is its own layer.
 
 In `partition` mode, the `partition-depth` parameter sets how many partition
 levels to split on:
@@ -136,6 +134,50 @@ The store lists the layers once, when it opens. Files added later appear when
 the store is reopened.
 
 A single-file URI is always one layer.
+
+### Columns of a layer
+
+The files of a layer can have different columns. The layer has the union of
+their top-level columns, matched by exact name.
+
+- Features read null for the columns missing from their file.
+- INT32 with INT64 gives an INT64 attribute, and FLOAT with DOUBLE gives a
+  DOUBLE attribute. This holds for plain numbers only: dates, decimals, times
+  and unsigned integers never widen.
+- Any other type difference fails the layer at its first use. The message
+  names the column, the two types and one file of each. The store adds a
+  hint: `layer-grouping=file` in `merged` mode. In `partition` mode, a
+  deeper `partition-depth`, or a store with `layer-grouping=file` at the
+  folder of these files.
+- The files must agree on the primary geometry column, and on the CRS, the
+  encoding and the edges of each geometry column. If they disagree, the first
+  use fails in the same way. Files without the geometry column are exempt,
+  and add nothing to the bounds of the layer.
+- A path-only Hive key missing from the path of a file, or set to
+  `__HIVE_DEFAULT_PARTITION__`, reads as null.
+- A Hive key that is also a column of some files takes the type of that
+  column. Files without the column take the value from their path, parsed as
+  that type. This works for boolean, integer, float, double, date and string
+  columns. Other types, such as a decimal, fail at the first use.
+- A configured `fid` column must have a value in all the files. An `id`
+  column without a value in some files gives synthetic ids (see
+  [Feature ids](#feature-ids)).
+
+DuckDB reads such files with `read_parquet(..., union_by_name = true)`. The
+store differs on these points:
+
+- Names match exactly, case included.
+- A type difference other than the two widenings fails. DuckDB falls back to
+  a wider type, such as text.
+- Structs are not merged field by field. Two structs of one name need the
+  same fields.
+- A geometry column has one CRS. DuckDB reads files whose CRS differ.
+- A Hive key that is also a column of the files takes the type and the
+  values of that column. DuckDB takes the value and the type of the path:
+  `month=01` over an integer column reads as the text `01`.
+- Path-only Hive keys follow the files' columns in path order. DuckDB sorts
+  them by name.
+- A path value such as `1.5` makes a double column. DuckDB makes it text.
 
 ## Cloud storage
 
@@ -266,8 +308,11 @@ and decimation counts in explain-analyze are deferred.
 Each feature needs an id. The store resolves it in this order:
 
 1. The column named by the `fid` connection parameter, when set. It must be a
-   non-geometry string or numeric column, or opening the store fails.
-2. Otherwise a column literally named `id`, when present and usable.
+   non-geometry string or numeric column, or opening the store fails. When a
+   file of the layer has no value for the column, the first use of the layer
+   fails and names that file.
+2. Otherwise a column literally named `id`, when it is usable and has a value
+   in all the files of the layer.
 3. Otherwise a synthetic per-read sequence number.
 
 When a feature id column resolves, that column's value is the feature id, and

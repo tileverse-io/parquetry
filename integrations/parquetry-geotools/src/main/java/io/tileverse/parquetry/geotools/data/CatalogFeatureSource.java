@@ -96,7 +96,12 @@ final class CatalogFeatureSource extends ContentFeatureSource {
             String fidColumn = ((CatalogDataStore) getDataStore()).fidColumn();
             try {
                 mapping = FeatureTypeMapper.map(
-                        getEntry().getTypeName(), getDataStore().getNamespaceURI(), ds.schema(), geo, fidColumn);
+                        getEntry().getTypeName(),
+                        getDataStore().getNamespaceURI(),
+                        ds.schema(),
+                        geo,
+                        fidColumn,
+                        ds.columnsNullInSomeFiles());
             } catch (IllegalArgumentException badConfiguration) {
                 throw new IOException(badConfiguration.getMessage(), badConfiguration);
             }

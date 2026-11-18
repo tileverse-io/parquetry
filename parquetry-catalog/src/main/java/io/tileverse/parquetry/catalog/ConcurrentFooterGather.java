@@ -120,14 +120,19 @@ final class ConcurrentFooterGather {
         }
     }
 
-    /** The sequential one-file gather; the returned file keeps its parsed source for the dataset to reuse. */
+    /**
+     * The sequential one-file gather; the returned file keeps its parsed source for the dataset to reuse. A footer
+     * failure is returned in the entry of the file, as in the concurrent gather.
+     */
     // S1181: an Error must close the byte source before it propagates unchanged; nothing here is swallowed.
     @SuppressWarnings("java:S1181")
     private static GatheredFile gatherSingle(FileEntry file) {
         ByteRangeSource source = file.open();
         try {
             return GatheredFile.extracted(source, ParquetSource.open(source), true);
-        } catch (RuntimeException | Error failure) {
+        } catch (RuntimeException footerFailure) {
+            return GatheredFile.failed(source, footerFailure);
+        } catch (Error failure) {
             closeSuppressing(source, failure);
             throw failure;
         }

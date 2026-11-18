@@ -51,6 +51,7 @@ import io.tileverse.parquetry.observe.QueryObserver;
 import io.tileverse.parquetry.observe.RowGroupRead;
 import io.tileverse.parquetry.schema.ColumnPath;
 import io.tileverse.parquetry.testkit.TestCorpus;
+import io.tileverse.parquetry.testsupport.FlatLongParquet;
 import io.tileverse.parquetry.testsupport.FooterRewrite;
 import io.tileverse.parquetry.testsupport.PointParquet;
 
@@ -288,6 +289,42 @@ class FilesetDatasetBoundsTest {
                         "covering boxes, a file without a bbox",
                         GeoParquetMetadataMode.V1_1_ONLY,
                         FooterRewrite.geoMetadataBboxRemoved("geometry")));
+    }
+
+    // The file without the geometry column comes first in listing order; the two point files are presented with a
+    // null column of their own.
+    @Test
+    void boundsSkipFilesWithoutGeometry() throws Exception {
+        Path data = Files.createDirectories(root.resolve("data"));
+        FlatLongParquet.writeIntFile(data.resolve("a-n.parquet"), "value", FlatLongParquet.longRange(0, 3));
+        PointParquet.writePoints(
+                data.resolve("b-g1.parquet"),
+                "geometry",
+                GeoParquetMetadataMode.DUAL_V1_1_AND_V2_0,
+                POINTS_PER_REGION[0]);
+        PointParquet.writePoints(
+                data.resolve("c-g2.parquet"),
+                "geometry",
+                GeoParquetMetadataMode.DUAL_V1_1_AND_V2_0,
+                POINTS_PER_REGION[1]);
+        BoundingBox bothPointFiles =
+                BoundingBox.builder().xmin(0).xmax(110).ymin(0).ymax(110).build();
+        BoundingBox firstPointFile =
+                BoundingBox.builder().xmin(0).xmax(10).ymin(0).ymax(10).build();
+        Predicate window = Pred.col("geometry").bboxIntersects(Bbox.of2d(-5.0, -5.0, 15.0, 15.0));
+        // Each file survives this predicate: the file without geometry through its values, the others through the box.
+        Predicate wideWindow = Pred.col("geometry").bboxIntersects(Bbox.of2d(-5.0, -5.0, 200.0, 200.0));
+        Predicate valueOrWideWindow = Pred.or(Pred.col("value").gtEq(0L), wideWindow);
+        try (FilesetCatalog catalog =
+                FilesetCatalog.open(FileSource.directory(data, "*.parquet"), CatalogOptions.defaults())) {
+            ParquetDataset dataset = onlyDataset(catalog);
+
+            assertSameBox2d(
+                    dataset.bounds(Predicate.ALWAYS_TRUE, ReadOptions.DEFAULTS).orElseThrow(), bothPointFiles);
+            assertSameBox2d(dataset.estimatedBounds(Predicate.ALWAYS_TRUE).orElseThrow(), bothPointFiles);
+            assertSameBox2d(dataset.bounds(window, ReadOptions.DEFAULTS).orElseThrow(), firstPointFile);
+            assertSameBox2d(dataset.estimatedBounds(valueOrWideWindow).orElseThrow(), bothPointFiles);
+        }
     }
 
     @Test

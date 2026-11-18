@@ -20,9 +20,7 @@
  * {@code DatasetCatalog} to one feature type and delegates schema, count, bounds, and record reading to
  * {@link io.tileverse.parquetry.geotools.data.CatalogFeatureSource}. The base store validates nothing; per-backend
  * stores (GeoParquet, STAC, and future catalog-backed stores such as Iceberg) subclass it and add their own dataset
- * checks. A single dataset reads as one feature type - a single file, or a directory/glob of same-schema files merged
- * into one layer; Hive {@code key=value} path segments are a physical-column pruning aid, not a feature-type
- * discriminator. This differs from GeoTools' DuckDB-based GeoParquet community module, which uses Hive partitions as
- * feature-type discriminators.
+ * checks. A single dataset reads as one feature type: a single file, or several files merged into one layer with the
+ * union of their columns.
  */
 package io.tileverse.parquetry.geotools.data;

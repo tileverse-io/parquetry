@@ -128,14 +128,17 @@ final class FeatureTypeMapper {
     }
 
     /**
-     * Maps the given schema and GeoParquet metadata to a {@link Mapping}.
+     * Maps the given schema and GeoParquet metadata to a {@link Mapping}. A column presented as null by some files
+     * cannot provide the feature id: those files would give their features a null id.
      *
      * @param typeName local name for the resulting feature type
      * @param namespaceUri optional namespace URI; may be null
-     * @param schema the parquet schema from the file footer
+     * @param schema the parquet schema of the dataset
      * @param geo the dataset's aggregated GeoParquet metadata; empty yields a geometryless feature type
      * @param configuredFidColumn the column to use as the feature id, or null to auto-detect a column named
      *     {@code "id"}
+     * @param columnsNullInSomeFiles the top-level columns presented as null by some files of the dataset, each with one
+     *     such file
      * @return the completed mapping
      */
     static Mapping map(
@@ -143,7 +146,8 @@ final class FeatureTypeMapper {
             String namespaceUri,
             ParquetSchema schema,
             Optional<GeoParquetMetadata> geo,
-            String configuredFidColumn) {
+            String configuredFidColumn,
+            Map<ColumnPath, String> columnsNullInSomeFiles) {
         String primaryGeometryColumn =
                 geo.map(GeoParquetMetadata::primaryColumn).orElse(null);
 
@@ -178,7 +182,8 @@ final class FeatureTypeMapper {
             ftb.setDefaultGeometry(defaultGeometryName);
         }
         List<AttributeMapping> mappedAttributes = List.copyOf(attributes);
-        Optional<AttributeMapping> fid = resolveFidAttribute(typeName, configuredFidColumn, mappedAttributes);
+        Optional<AttributeMapping> fid =
+                resolveFidAttribute(typeName, configuredFidColumn, mappedAttributes, columnsNullInSomeFiles);
         return new Mapping(ftb.buildFeatureType(), schema, mappedAttributes, fid, Map.copyOf(geometrySrids));
     }
 
@@ -327,18 +332,28 @@ final class FeatureTypeMapper {
     /**
      * Resolves which attribute provides the feature id.
      *
-     * <p>An explicitly configured column name must match a usable attribute, or it is a configuration error. With no
-     * explicit name, an attribute literally named {@code "id"} is used when present and usable. When neither resolves,
-     * the result is empty and the reader falls back to a synthetic per-read feature id.
+     * <p>An explicitly configured column name must match a usable attribute with a value in all the files, or it is a
+     * configuration error. With no explicit name, an attribute literally named {@code "id"} is used when it is usable
+     * and has a value in all the files. When neither resolves, the result is empty and the reader falls back to a
+     * synthetic per-read feature id.
+     *
+     * @param columnsNullInSomeFiles the top-level columns presented as null by some files of the dataset, each with one
+     *     such file
      */
     static Optional<AttributeMapping> resolveFidAttribute(
-            String typeName, String configuredColumn, List<AttributeMapping> attributes) {
+            String typeName,
+            String configuredColumn,
+            List<AttributeMapping> attributes,
+            Map<ColumnPath, String> columnsNullInSomeFiles) {
         if (configuredColumn != null && !configuredColumn.isBlank()) {
-            return Optional.of(requireUsableFid(typeName, configuredColumn, attributes));
+            AttributeMapping configured = requireUsableFid(typeName, configuredColumn, attributes);
+            requireValueInAllFiles(typeName, configured, columnsNullInSomeFiles);
+            return Optional.of(configured);
         }
         return attributes.stream()
                 .filter(attr -> attr.name().equals(DEFAULT_FID_COLUMN))
                 .filter(FeatureTypeMapper::isUsableFid)
+                .filter(attr -> !columnsNullInSomeFiles.containsKey(attr.path()))
                 .findFirst();
     }
 
@@ -351,6 +366,15 @@ final class FeatureTypeMapper {
                 .orElseThrow(() -> new IllegalArgumentException(
                         "feature id column '%s' is not a usable (non-geometry, string or numeric) attribute of feature type '%s'"
                                 .formatted(column, typeName)));
+    }
+
+    private static void requireValueInAllFiles(
+            String typeName, AttributeMapping fid, Map<ColumnPath, String> columnsNullInSomeFiles) {
+        String fileWithoutFid = columnsNullInSomeFiles.get(fid.path());
+        if (fileWithoutFid != null) {
+            throw new IllegalArgumentException("feature id column '%s' is null in '%s' of feature type '%s'"
+                    .formatted(fid.name(), fileWithoutFid, typeName));
+        }
     }
 
     /** A usable feature id attribute is non-geometry and binds to a string or numeric type that stringifies cleanly. */

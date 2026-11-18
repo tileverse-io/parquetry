@@ -80,8 +80,8 @@ A Parquet file without geometry columns opens too, as a layer without geometry.
 
 A single file is always one layer. For a directory, the `layer-grouping` parameter decides:
 
-- `merged` reads the `.parquet` files under the directory, at any depth, as one layer. The files must have the same schema. A tree of Hive partitions, with directories such as `year=2024/`, fits this mode, and its partition values become columns ([Multi-file datasets](../guides/datasets.md#skip-partitions)).
-- `file` publishes each `.parquet` file at the top of the directory as its own layer, named after the file. The files may have different schemas, as in a directory holding one file per theme. This mode does not look into subdirectories: a tree of Hive partitions has no file at its top, and opening it fails with "no files found".
+- `merged` reads the `.parquet` files under the directory, at any depth, as one layer. A tree of Hive partitions, with directories such as `year=2024/`, fits this mode, and its partition values become columns ([Multi-file datasets](../guides/datasets.md#skip-partitions)).
+- `file` publishes each `.parquet` file at the top of the directory as its own layer, named after the file. It suits a directory holding one file per theme. This mode does not look into subdirectories: a tree of Hive partitions has no file at its top, and opening it fails with "no files found".
 - `partition` publishes each Hive partition as its own layer, made of the files below the same `key=value` folders.
 
 By default, the store splits on all the partition levels. `partition-depth` limits the split to the first ones. On an Overture Maps release, laid out as `theme=<theme>/type=<type>/`:
@@ -100,7 +100,11 @@ The location of a `partition` store can be a glob with `*` and `**`, such as `s3
 
 `key=value` folders above the location count as partitions too, in all three modes: a store opened at `.../theme=buildings/` has a `theme` attribute.
 
-A store over files with different schemas in `merged` mode fails when a layer is first read, and the error names the `layer-grouping` parameter.
+### Columns of a layer
+
+The files of a layer can have different columns. The layer has all of them, and features read null for the columns missing from their file. On an Overture Maps release with `partition-depth=1`, the `theme_buildings` layer has the columns of both `building` and `building_part`.
+
+Columns with the same name must have the same type, except that `INT32` widens to `INT64` and `FLOAT` to `DOUBLE`. The files must also agree on the coordinate reference system of each geometry column. When they do not, the first read of the layer fails, and the error suggests `layer-grouping=file` or a deeper `partition-depth`. [Files with different columns](../guides/datasets.md#files-with-different-columns) has the full rules.
 
 ## Filters pushed into the read
 
@@ -129,8 +133,8 @@ When GeoServer draws a map at a small scale, many features fall on the same pixe
 
 The store takes the feature ids from:
 
-1. The column named by the `fid` parameter, when set. It must be a string, numeric or UUID column, not a geometry, or the store fails to open the layer.
-2. Otherwise, a column named `id`, when the file has one of those types.
+1. The column named by the `fid` parameter, when set. It must be a string, numeric or UUID column, not a geometry, or the store fails to open the layer. All the files of the layer must have it: if one does not, the first read of the layer fails and the error names that file.
+2. Otherwise, a column named `id`, when it has one of those types and is present in all the files of the layer.
 3. Otherwise, sequence numbers given to the features by the read.
 
 With a feature id column, `Id` filters work, and the read uses them to skip row groups and pages. Sequence numbers change between reads: the store rejects an `Id` filter on such a layer with an error, rather than returning wrong features.

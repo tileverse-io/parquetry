@@ -20,11 +20,21 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 
 import org.junit.jupiter.api.Test;
 
+import io.tileverse.parquetry.dataset.GeoMetadataAggregator.FileGeoMetadata;
 import io.tileverse.parquetry.format.BoundingBox;
+import io.tileverse.parquetry.format.LogicalType;
+import io.tileverse.parquetry.schema.ParquetSchema;
+import io.tileverse.parquetry.schema.ParquetSchemaException;
+import io.tileverse.parquetry.schema.PrimitiveKind;
+import io.tileverse.parquetry.schema.Repetition;
+import io.tileverse.parquetry.schema.SchemaNode;
+import io.tileverse.parquetry.schema.geo.ParquetCrs;
 import io.tileverse.parquetry.schema.geo.geoparquet.GeoColumn;
 import io.tileverse.parquetry.schema.geo.geoparquet.GeoParquetMetadata;
 
@@ -43,6 +53,10 @@ class GeoMetadataAggregatorTest {
     // Same primary column and geometry as GEO_A, but with an explicit CRS where GEO_A has none.
     private static final String GEO_WITH_CRS =
             "{\"version\":\"1.1.0\",\"primary_column\":\"geometry\",\"columns\":{\"geometry\":{\"encoding\":\"WKB\",\"crs\":{\"type\":\"GeographicCRS\",\"name\":\"WGS 84\"},\"geometry_types\":[\"Point\"],\"bbox\":[0,0,10,10]}}}";
+
+    // An EPSG CRS: the format arguments are its name and its code.
+    private static final String GEO_EPSG =
+            "{\"version\":\"1.1.0\",\"primary_column\":\"geometry\",\"columns\":{\"geometry\":{\"encoding\":\"WKB\",\"crs\":{\"type\":\"GeographicCRS\",\"name\":\"%s\",\"id\":{\"authority\":\"EPSG\",\"code\":%d}},\"geometry_types\":[\"Point\"],\"bbox\":[0,0,10,10]}}}";
 
     // Same primary column and geometry as GEO_A, but encoded as native "point" rather than "WKB".
     private static final String GEO_POINT_ENCODING =
@@ -103,8 +117,8 @@ class GeoMetadataAggregatorTest {
 
     @Test
     void filesWithoutGeoMetadataAloneAggregateToNothing() {
-        assertThat(GeoMetadataAggregator.aggregate(List.of(Optional.empty(), Optional.empty())))
-                .isEmpty();
+        List<FileGeoMetadata> files = List.of(withoutGeo("a.parquet", "geometry"), withoutGeo("b.parquet", "geometry"));
+        assertThat(GeoMetadataAggregator.aggregate(files)).isEmpty();
     }
 
     @Test
@@ -112,7 +126,7 @@ class GeoMetadataAggregatorTest {
         GeoParquetMetadata a = GeoParquetMetadata.parse(GEO_A);
 
         Optional<GeoParquetMetadata> merged =
-                GeoMetadataAggregator.aggregate(List.of(Optional.of(a), Optional.empty()));
+                GeoMetadataAggregator.aggregate(List.of(withGeo("a.parquet", a), withoutGeo("b.parquet", "geometry")));
 
         GeoColumn geometry = merged.orElseThrow().columns().get("geometry");
         assertThat(geometry.bbox()).isEmpty();
@@ -120,14 +134,24 @@ class GeoMetadataAggregatorTest {
     }
 
     @Test
-    void aFileWithoutTheColumnLeavesItsBboxUnknown() {
+    void fileWithoutTheColumnKeepsBbox() {
         GeoParquetMetadata onlyGeometry = GeoParquetMetadata.parse(GEO_ONLY_GEOMETRY);
         GeoParquetMetadata twoColumns = GeoParquetMetadata.parse(GEO_TWO_COLUMNS);
 
         Optional<GeoParquetMetadata> merged = GeoMetadataAggregator.aggregate(eachFile(twoColumns, onlyGeometry));
 
+        assertThat(merged.orElseThrow().columns().get("geometry2").bbox())
+                .hasValueSatisfying(bbox -> assertThat(bbox.xmax()).isEqualTo(2));
+    }
+
+    @Test
+    void plainFileKeepsBbox() {
+        GeoParquetMetadata a = GeoParquetMetadata.parse(GEO_A);
+
+        Optional<GeoParquetMetadata> merged =
+                GeoMetadataAggregator.aggregate(List.of(withoutGeo("plain.parquet", "value"), withGeo("a.parquet", a)));
+
         assertThat(merged.orElseThrow().columns().get("geometry").bbox()).isPresent();
-        assertThat(merged.orElseThrow().columns().get("geometry2").bbox()).isEmpty();
     }
 
     /** A declared bbox with an infinite bound proves nothing about its file, like a missing one. */
@@ -155,20 +179,22 @@ class GeoMetadataAggregatorTest {
     void rejectsDisagreeingPrimaryColumn() {
         GeoParquetMetadata a = GeoParquetMetadata.parse(GEO_A);
         GeoParquetMetadata other = GeoParquetMetadata.parse(GEO_OTHER_PRIMARY);
-        List<Optional<GeoParquetMetadata>> disagreeing = eachFile(a, other);
+        List<FileGeoMetadata> disagreeing = eachFile(a, other);
         assertThatThrownBy(() -> GeoMetadataAggregator.aggregate(disagreeing))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("primary column");
+                .isInstanceOf(ParquetSchemaException.class)
+                .hasMessage("geo metadata has primary column 'geometry' in 'file-0.parquet'"
+                        + " and primary column 'geom' in 'file-1.parquet'");
     }
 
     @Test
     void rejectsDisagreeingCrs() {
         GeoParquetMetadata noCrs = GeoParquetMetadata.parse(GEO_A);
         GeoParquetMetadata withCrs = GeoParquetMetadata.parse(GEO_WITH_CRS);
-        List<Optional<GeoParquetMetadata>> disagreeing = eachFile(noCrs, withCrs);
+        List<FileGeoMetadata> disagreeing = eachFile(noCrs, withCrs);
         assertThatThrownBy(() -> GeoMetadataAggregator.aggregate(disagreeing))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("crs");
+                .isInstanceOf(ParquetSchemaException.class)
+                .hasMessage("geo column 'geometry' has crs absent in 'file-0.parquet'"
+                        + " and crs WGS 84 in 'file-1.parquet'");
     }
 
     @Test
@@ -197,18 +223,133 @@ class GeoMetadataAggregatorTest {
     void rejectsDisagreeingEncoding() {
         GeoParquetMetadata wkb = GeoParquetMetadata.parse(GEO_A);
         GeoParquetMetadata point = GeoParquetMetadata.parse(GEO_POINT_ENCODING);
-        List<Optional<GeoParquetMetadata>> disagreeing = eachFile(wkb, point);
+        List<FileGeoMetadata> disagreeing = eachFile(wkb, point);
         assertThatThrownBy(() -> GeoMetadataAggregator.aggregate(disagreeing))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("encoding");
+                .isInstanceOf(ParquetSchemaException.class)
+                .hasMessage("geo column 'geometry' has encoding WKB in 'file-0.parquet'"
+                        + " and encoding point in 'file-1.parquet'");
     }
 
-    /** One entry per file, each file with geo metadata. */
-    private static List<Optional<GeoParquetMetadata>> eachFile(GeoParquetMetadata... files) {
-        List<Optional<GeoParquetMetadata>> perFile = new ArrayList<>(files.length);
-        for (GeoParquetMetadata file : files) {
-            perFile.add(Optional.of(file));
+    // The reader turns the edges of the geo metadata into a Geometry or Geography annotation of the column.
+    @Test
+    void rejectsDisagreeingEdges() {
+        GeoParquetMetadata a = GeoParquetMetadata.parse(GEO_A);
+        LogicalType geography = new LogicalType.Geography(Optional.empty(), Optional.empty());
+        ParquetSchema spherical = schema(List.of(binaryColumn("geometry", geography)));
+        List<FileGeoMetadata> disagreeing = List.of(
+                withGeo("planar.parquet", a), new FileGeoMetadata("spherical.parquet", spherical, Optional.of(a)));
+
+        assertThatThrownBy(() -> GeoMetadataAggregator.aggregate(disagreeing))
+                .isInstanceOf(ParquetSchemaException.class)
+                .hasMessage("geo column 'geometry' has edges planar in 'planar.parquet'"
+                        + " and edges spherical in 'spherical.parquet'");
+    }
+
+    // GeoParquet 2.0 files may hold the CRS in the annotation of the column only.
+    @Test
+    void rejectsCrsOfAnnotations() {
+        List<FileGeoMetadata> disagreeing = List.of(
+                withoutGeo("a.parquet", "geometry", geometryIn(new ParquetCrs.Srid(4326))),
+                withoutGeo("b.parquet", "geometry", geometryIn(new ParquetCrs.Srid(3857))));
+
+        assertThatThrownBy(() -> GeoMetadataAggregator.aggregate(disagreeing))
+                .isInstanceOf(ParquetSchemaException.class)
+                .hasMessage("geo column 'geometry' has crs srid:4326 in 'a.parquet' and crs srid:3857 in 'b.parquet'");
+    }
+
+    @Test
+    void rejectsJsonAgainstNativeCrs() {
+        GeoParquetMetadata withCrs = GeoParquetMetadata.parse(GEO_WITH_CRS);
+        LogicalType epsg3857 = geometryIn(new ParquetCrs.AuthorityCode("EPSG", "3857"));
+        List<FileGeoMetadata> disagreeing =
+                List.of(withGeo("json.parquet", withCrs), withoutGeo("native.parquet", "geometry", epsg3857));
+
+        assertThatThrownBy(() -> GeoMetadataAggregator.aggregate(disagreeing))
+                .isInstanceOf(ParquetSchemaException.class)
+                .hasMessage("geo column 'geometry' has crs WGS 84 in 'json.parquet'"
+                        + " and crs EPSG:3857 in 'native.parquet'");
+    }
+
+    // A native annotation without a CRS hides the CRS of the geo metadata, read by GeoTools.
+    @Test
+    void rejectsJsonCrsBehindAnnotation() {
+        ParquetSchema withoutCrs =
+                schema(List.of(binaryColumn("geometry", new LogicalType.Geometry(Optional.empty()))));
+        GeoParquetMetadata wgs84 = GeoParquetMetadata.parse(GEO_EPSG.formatted("WGS 84", 4326));
+        GeoParquetMetadata webMercator = GeoParquetMetadata.parse(GEO_EPSG.formatted("WGS 84 / Pseudo-Mercator", 3857));
+        List<FileGeoMetadata> disagreeing = List.of(
+                new FileGeoMetadata("a.parquet", withoutCrs, Optional.of(wgs84)),
+                new FileGeoMetadata("b.parquet", withoutCrs, Optional.of(webMercator)));
+
+        assertThatThrownBy(() -> GeoMetadataAggregator.aggregate(disagreeing))
+                .isInstanceOf(ParquetSchemaException.class)
+                .hasMessage("geo column 'geometry' has crs EPSG:4326 in 'a.parquet' and crs EPSG:3857 in 'b.parquet'");
+    }
+
+    @Test
+    void sameCrsIdOtherDefinition() {
+        GeoParquetMetadata first = GeoParquetMetadata.parse(GEO_EPSG.formatted("WGS 84", 4326));
+        GeoParquetMetadata other = GeoParquetMetadata.parse(GEO_EPSG.formatted("WGS 1984", 4326));
+        List<FileGeoMetadata> disagreeing = eachFile(first, other);
+
+        assertThatThrownBy(() -> GeoMetadataAggregator.aggregate(disagreeing))
+                .isInstanceOf(ParquetSchemaException.class)
+                .hasMessage("geo column 'geometry' has crs EPSG:4326 in 'file-0.parquet'"
+                        + " and crs EPSG:4326 in 'file-1.parquet'; the two definitions of the crs differ");
+    }
+
+    /** One entry per file, each file named {@code file-<index>.parquet} and holding the columns of its geo metadata. */
+    private static List<FileGeoMetadata> eachFile(GeoParquetMetadata... files) {
+        List<FileGeoMetadata> perFile = new ArrayList<>(files.length);
+        for (int index = 0; index < files.length; index++) {
+            perFile.add(withGeo("file-" + index + ".parquet", files[index]));
         }
         return perFile;
+    }
+
+    /** A file holding the columns of {@code geo}, annotated with their CRS and edges as the reader does. */
+    private static FileGeoMetadata withGeo(String location, GeoParquetMetadata geo) {
+        List<SchemaNode> children = new ArrayList<>();
+        for (Map.Entry<String, GeoColumn> column : geo.columns().entrySet()) {
+            children.add(binaryColumn(column.getKey(), annotationOf(column.getValue())));
+        }
+        return new FileGeoMetadata(location, schema(children), Optional.of(geo));
+    }
+
+    private static LogicalType annotationOf(GeoColumn column) {
+        Optional<ParquetCrs> crs = column.crs().nativeCrs();
+        boolean spherical = column.edges().filter("spherical"::equalsIgnoreCase).isPresent();
+        if (spherical) {
+            return new LogicalType.Geography(crs, Optional.empty());
+        }
+        return new LogicalType.Geometry(crs);
+    }
+
+    /** A file without geo metadata, holding {@code column} annotated with {@code annotation} unless it is null. */
+    private static FileGeoMetadata withoutGeo(String location, String column, LogicalType annotation) {
+        ParquetSchema schema = schema(List.of(binaryColumn(column, annotation)));
+        return new FileGeoMetadata(location, schema, Optional.empty());
+    }
+
+    private static FileGeoMetadata withoutGeo(String location, String column) {
+        return withoutGeo(location, column, null);
+    }
+
+    private static LogicalType geometryIn(ParquetCrs crs) {
+        return new LogicalType.Geometry(Optional.of(crs));
+    }
+
+    private static SchemaNode binaryColumn(String name, LogicalType annotation) {
+        return new SchemaNode.Primitive(
+                name,
+                Repetition.OPTIONAL,
+                PrimitiveKind.BYTE_ARRAY,
+                OptionalInt.empty(),
+                Optional.ofNullable(annotation),
+                0);
+    }
+
+    private static ParquetSchema schema(List<SchemaNode> children) {
+        return new ParquetSchema(new SchemaNode.Group("schema", Repetition.REQUIRED, children, Optional.empty(), 0));
     }
 }

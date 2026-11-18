@@ -15,6 +15,7 @@
  */
 package io.tileverse.parquetry.dataset;
 
+import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Stream;
 
@@ -28,6 +29,7 @@ import io.tileverse.parquetry.filter.Projection;
 import io.tileverse.parquetry.format.BoundingBox;
 import io.tileverse.parquetry.materializer.Materializer;
 import io.tileverse.parquetry.record.ParquetRecord;
+import io.tileverse.parquetry.schema.ColumnPath;
 import io.tileverse.parquetry.schema.ParquetSchema;
 
 /**
@@ -56,6 +58,15 @@ public interface ParquetDataset extends ParquetReader {
 
     /** The unified, field-id-aware schema of the dataset. */
     ParquetSchema schema();
+
+    /**
+     * The top-level columns of the dataset presented as null by some files, each with the location of one such file. A
+     * column missing from a file counts unless the path of the file gives its value, as a Hive key does. A Hive key
+     * without a value in the path of a file counts too. Empty when each file presents a value for each column.
+     */
+    default Map<ColumnPath, String> columnsNullInSomeFiles() {
+        return Map.of();
+    }
 
     /** The pinned snapshot for a versioned dataset; empty for pure-parquet. */
     Optional<CatalogSnapshot> snapshot();

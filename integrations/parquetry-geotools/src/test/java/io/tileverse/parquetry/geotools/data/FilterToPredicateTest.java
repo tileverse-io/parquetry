@@ -935,7 +935,8 @@ class FilterToPredicateTest {
         NestedFixtures.writeSample(file);
         try (FilesetCatalog catalog = NestedFixtures.openCatalog(file)) {
             GeoParquetDataset dataset = (GeoParquetDataset) catalog.dataset("nested");
-            Mapping mapping = FeatureTypeMapper.map("nested", null, dataset.schema(), dataset.geoMetadata(), null);
+            Mapping mapping =
+                    FeatureTypeMapper.map("nested", null, dataset.schema(), dataset.geoMetadata(), null, Map.of());
             CoordinateReferenceSystem crs = mapping.featureType().getCoordinateReferenceSystem();
             ColumnPath physicalLocality = dataset.schema()
                     .resolve(ColumnPath.of("addresses", "locality"))

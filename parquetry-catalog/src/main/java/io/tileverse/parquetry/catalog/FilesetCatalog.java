@@ -24,43 +24,62 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.SequencedMap;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
+import io.tileverse.parquetry.columnar.ConstantVectors;
 import io.tileverse.parquetry.data.FooterMetadataCache;
 import io.tileverse.parquetry.dataset.DatasetCapabilities;
+import io.tileverse.parquetry.dataset.FileSchemaUnion;
+import io.tileverse.parquetry.dataset.FileSchemaUnion.ColumnShape;
+import io.tileverse.parquetry.dataset.FileSchemaUnion.FileShape;
 import io.tileverse.parquetry.dataset.FilesetDataset;
 import io.tileverse.parquetry.dataset.GeoMetadataAggregator;
+import io.tileverse.parquetry.dataset.GeoMetadataAggregator.FileGeoMetadata;
 import io.tileverse.parquetry.dataset.HivePartitionResolver;
 import io.tileverse.parquetry.dataset.HivePartitioning;
 import io.tileverse.parquetry.dataset.OpenOptions;
 import io.tileverse.parquetry.dataset.ParquetDataset;
 import io.tileverse.parquetry.dataset.ParquetSource;
+import io.tileverse.parquetry.filter.Value;
+import io.tileverse.parquetry.filter.prune.ColumnStatistics;
 import io.tileverse.parquetry.filter.prune.FileStats;
+import io.tileverse.parquetry.format.ParquetFormatException;
 import io.tileverse.parquetry.io.ByteRangeSource;
 import io.tileverse.parquetry.io.FileEntry;
 import io.tileverse.parquetry.io.FileSource;
+import io.tileverse.parquetry.schema.ColumnPath;
 import io.tileverse.parquetry.schema.ParquetSchema;
 import io.tileverse.parquetry.schema.ParquetSchemaException;
+import io.tileverse.parquetry.schema.PrimitiveKind;
+import io.tileverse.parquetry.schema.SchemaNode;
 import io.tileverse.parquetry.schema.geo.geoparquet.GeoParquetMetadata;
 
 /**
  * The file-based {@link DatasetCatalog}: it resolves datasets from a {@link FileSource} in one of three groupings.
- * {@link #open} merges every matched file into one {@link FilesetDataset} (all files must share a schema by equality),
- * whether that source is a single file, a directory glob, or a Hive-partitioned tree. {@link #openPerFile} publishes
- * each listed file as its own single-file dataset. {@link #openPerPartition} publishes one dataset per Hive partition.
- * The open forms read no file bytes: dataset names derive from the listing (and {@link CatalogOptions#datasetName()})
- * alone, and a dataset is built, its footers fetched and decoded, only when {@link #dataset(String)} first resolves it.
+ * {@link #open} merges the matched files into one {@link FilesetDataset}, whether that source is a single file, a
+ * directory glob, or a Hive-partitioned tree. {@link #openPerFile} publishes each listed file as its own single-file
+ * dataset. {@link #openPerPartition} publishes one dataset per Hive partition. The open forms read no file bytes:
+ * dataset names derive from the listing (and {@link CatalogOptions#datasetName()}) alone, and a dataset is built, its
+ * footers fetched and decoded, only when {@link #dataset(String)} first resolves it.
+ *
+ * <p>The schema of a dataset of several files is the union of the top-level columns of its files, matched by exact name
+ * (see {@link FileSchemaUnion}). A column missing from a file reads as null for the rows of that file. Two columns of
+ * one name need the same type, except that INT32 widens to INT64 and FLOAT to DOUBLE for plain numbers. Any other
+ * difference fails the first resolution of the dataset with a {@link ParquetSchemaException} naming the column and two
+ * files.
  *
  * <p>Resolving the merged dataset gathers every file's metadata in one pass (schema, GeoParquet {@code geo} metadata,
  * row count, and Hive partition values), reading a footer only when {@link FooterMetadataCache} does not already hold
  * that file's metadata, overlapping the fetches on virtual threads and dropping each decoded footer once its metadata
  * is extracted: a resolved dataset keeps only the compact per-file planning state, and a query reopens the surviving
- * files through that same cache. From the gathered metadata the partition keys are bound
+ * files through that same cache. From the gathered metadata the schemas are unioned, the partition keys are bound
  * ({@link HivePartitioning#bind}: a key matching a physical column prunes that column, a path-only key is synthesized
  * into an appended column), the per-file {@code geo} metadata is unioned ({@link GeoMetadataAggregator#aggregate}), and
  * one {@link FilesetDataset} is built with per-file partition {@link FileStats} for pruning.
@@ -101,13 +120,13 @@ public final class FilesetCatalog implements DatasetCatalog {
     }
 
     /**
-     * Opens a catalog merging every listed file into one dataset. All files must share a schema by equality. A Hive
-     * partition key matching a physical column prunes that column; a path-only key is synthesized into an appended
-     * column.
+     * Opens a catalog merging the listed files into one dataset. The schema of the dataset is the union of the columns
+     * of its files, and two columns of one name need the same type (see the class description). A Hive partition key
+     * matching a physical column prunes that column; a path-only key is synthesized into an appended column.
      *
      * <p>Open reads no file bytes: the dataset name comes from {@code options} or the root URI, and the merged dataset
-     * is built (every footer fetched and decoded, schema equality validated) only when {@link #dataset(String)} first
-     * resolves it. A schema mismatch or a corrupt footer therefore fails at that first resolution, not at open.
+     * is built (the footers fetched and decoded, the schemas unioned) only when {@link #dataset(String)} first resolves
+     * it. A type conflict or a corrupt footer therefore fails at that first resolution, not at open.
      *
      * @throws IllegalArgumentException if {@code source} lists no files
      * @throws java.io.UncheckedIOException if the source fails to list
@@ -124,8 +143,8 @@ public final class FilesetCatalog implements DatasetCatalog {
     /**
      * Opens a catalog publishing one dataset per file: every file the {@link FileSource} lists becomes its own
      * single-file dataset, named by its file name with the extension stripped, in relative-path order. Files never
-     * merge and need not share a schema; a directory of heterogeneous files (one Natural Earth theme per file) resolves
-     * to one dataset each.
+     * merge, and the schema of each dataset is the schema of its file; a directory of heterogeneous files (one Natural
+     * Earth theme per file) resolves to one dataset each.
      *
      * <p>Open reads no file bytes: the dataset names come from the listing alone, and each file's dataset is built (its
      * footer fetched and decoded) only when {@link #dataset(String)} first resolves it. A file whose footer is corrupt
@@ -146,10 +165,10 @@ public final class FilesetCatalog implements DatasetCatalog {
 
     /**
      * Opens a catalog publishing one dataset per Hive partition. The files below the same {@code key=value} folders
-     * merge into one dataset, and must share a schema by equality. A file outside any {@code key=value} folder is its
-     * own dataset. The names follow the layer names of the GeoTools community GeoParquet store: {@code theme=a/type=x}
-     * gives {@code theme_a_type_x}, and a plain file gives its name without the {@code .parquet} suffix. Datasets keep
-     * the order of their first file in relative-path order.
+     * merge into one dataset. Its schema is the union of the columns of these files (see the class description). A file
+     * outside any {@code key=value} folder is its own dataset. The names follow the layer names of the GeoTools
+     * community GeoParquet store: {@code theme=a/type=x} gives {@code theme_a_type_x}, and a plain file gives its name
+     * without the {@code .parquet} suffix. Datasets keep the order of their first file in relative-path order.
      *
      * <p>{@code partitionDepth} limits the partition levels used to tell datasets apart. Empty means all levels. A
      * depth of {@code N} keeps the first {@code N} levels, and the deeper levels become filterable columns of the
@@ -269,45 +288,37 @@ public final class FilesetCatalog implements DatasetCatalog {
         }
     }
 
-    @SuppressWarnings("java:S2259") // open() guarantees at least one file; the loop always assigns unifiedSchema
     private static ParquetDataset buildDataset(
             List<FileEntry> files,
             List<ConcurrentFooterGather.GatheredFile> gathered,
             CatalogOptions options,
             URI root) {
 
-        // The schema-equality check runs sequentially over the index-ordered gather results, keeping its failure
-        // message deterministic (first file vs the first offender in listing order).
-        List<Optional<GeoParquetMetadata>> perFileGeo = new ArrayList<>(files.size());
+        List<String> locations = files.stream().map(FileEntry::relativePath).toList();
+        FileSchemaUnion union = schemaUnion(gathered, locations);
+        requireMissingColumnsReadableAsNull(union);
+        List<FileGeoMetadata> perFileGeo = new ArrayList<>(files.size());
         List<Map<String, String>> perFilePartitions = new ArrayList<>(files.size());
         List<FileStats> perFileFooterStats = new ArrayList<>(files.size());
-        ParquetSchema unifiedSchema = null;
         for (int index = 0; index < files.size(); index++) {
             ConcurrentFooterGather.GatheredFile file = gathered.get(index);
-            if (file.footerFailure() != null) {
-                throw file.footerFailure();
-            }
-            ParquetSchema schema = file.schema();
-            if (unifiedSchema == null) {
-                unifiedSchema = schema;
-            } else if (!unifiedSchema.equals(schema)) {
-                throw new ParquetSchemaException("files '" + files.get(0).relativePath() + "' and '"
-                        + files.get(index).relativePath() + "' do not share a schema by equality");
-            }
-            perFileGeo.add(parseGeoMetadata(file.geoJson(), files.get(index)));
+            Optional<GeoParquetMetadata> geo = parseGeoMetadata(file.geoJson(), files.get(index));
+            perFileGeo.add(new FileGeoMetadata(locations.get(index), file.schema(), geo));
             Map<String, String> partitions =
                     HivePartitionResolver.partitionValues(root, files.get(index).relativePath());
             perFilePartitions.add(partitions);
             perFileFooterStats.add(file.fileStats());
         }
 
-        HivePartitioning partitioning = HivePartitioning.bind(perFilePartitions, unifiedSchema);
-        ParquetSchema augmentedSchema = unifiedSchema.withAppendedLeaves(partitioning.syntheticLeaves());
+        HivePartitioning partitioning = HivePartitioning.bind(perFilePartitions, union.schema());
+        requireReadableKeyValues(partitioning, union, perFilePartitions, locations);
+        ParquetSchema augmentedSchema = union.schema().withAppendedLeaves(partitioning.syntheticLeaves());
         List<FileStats> stats = new ArrayList<>(files.size());
         for (int index = 0; index < files.size(); index++) {
             FileStats footer = perFileFooterStats.get(index);
+            FileStats inUnion = statsInUnion(union, index, footer);
             FileStats hive = partitioning.fileStats(perFilePartitions.get(index), footer.recordCount());
-            stats.add(footer.withOverrides(hive));
+            stats.add(inUnion.withOverrides(hive));
         }
 
         Optional<GeoParquetMetadata> aggregatedGeo = GeoMetadataAggregator.aggregate(perFileGeo);
@@ -321,19 +332,141 @@ public final class FilesetCatalog implements DatasetCatalog {
                 .toList();
         DatasetCapabilities caps = capabilities(partitioning, aggregatedGeo);
         String name = options.datasetName().orElseGet(() -> deriveName(files, root));
-        List<String> locations = files.stream().map(FileEntry::relativePath).toList();
         FilesetDataset.PartitionContext partitions =
                 new FilesetDataset.PartitionContext(augmentedSchema, partitioning, perFilePartitions, stats);
         return new FilesetDataset(
-                name,
-                unifiedSchema,
-                singleFile,
-                partitions,
-                opened,
-                locations,
-                caps,
-                aggregatedGeo,
-                OpenOptions.DEFAULTS);
+                name, union, singleFile, partitions, opened, locations, caps, aggregatedGeo, OpenOptions.DEFAULTS);
+    }
+
+    /**
+     * The union of the schemas of the gathered files. The first file without a readable footer fails the build, after
+     * the files listed before it: a type conflict between those files is reported first, as it comes first in listing
+     * order.
+     */
+    private static FileSchemaUnion schemaUnion(
+            List<ConcurrentFooterGather.GatheredFile> gathered, List<String> locations) {
+        List<ParquetSchema> schemas = new ArrayList<>(gathered.size());
+        for (ConcurrentFooterGather.GatheredFile file : gathered) {
+            if (file.footerFailure() != null) {
+                requireNoConflictBefore(schemas, locations);
+                throw namingTheFile(file.footerFailure(), locations.get(schemas.size()));
+            }
+            schemas.add(file.schema());
+        }
+        return FileSchemaUnion.of(schemas, locations);
+    }
+
+    private static void requireNoConflictBefore(List<ParquetSchema> schemas, List<String> locations) {
+        if (!schemas.isEmpty()) {
+            FileSchemaUnion.of(schemas, locations.subList(0, schemas.size()));
+        }
+    }
+
+    /**
+     * A footer failure with the location of its file. The format failures of the reader name no file, and a listing of
+     * all files can match a file of another format.
+     */
+    private static RuntimeException namingTheFile(RuntimeException footerFailure, String location) {
+        if (footerFailure instanceof ParquetFormatException formatFailure) {
+            return formatFailure.withContext(readFailureContext(location, formatFailure.getMessage()));
+        }
+        return footerFailure;
+    }
+
+    // The reason is repeated in the message: a GeoServer page shows the message of the outer exception only.
+    private static String readFailureContext(String location, String reason) {
+        if (reason == null) {
+            return "cannot read '%s'".formatted(location);
+        }
+        return "cannot read '%s': %s".formatted(location, reason.strip());
+    }
+
+    /**
+     * Rejects a column missing from some files when its type has no all-null form, such as a shredded Variant. The rows
+     * of the files without it could not be read.
+     */
+    private static void requireMissingColumnsReadableAsNull(FileSchemaUnion union) {
+        for (Map.Entry<ColumnPath, String> missing :
+                union.columnsMissingInSomeFiles().entrySet()) {
+            SchemaNode column = union.schema().find(missing.getKey()).orElseThrow();
+            if (!ConstantVectors.hasNullForm(column)) {
+                throw new ParquetSchemaException("column '%s' is missing from '%s', and its type cannot be read as null"
+                        .formatted(missing.getKey().dot(), missing.getValue()));
+            }
+        }
+    }
+
+    /**
+     * Rejects a Hive key value standing for a column missing from a file, when the value does not parse as the type of
+     * the column. A uniform dataset has no missing column.
+     */
+    private static void requireReadableKeyValues(
+            HivePartitioning partitioning,
+            FileSchemaUnion union,
+            List<Map<String, String>> perFilePartitions,
+            List<String> locations) {
+        if (union.uniform()) {
+            return;
+        }
+        for (int index = 0; index < locations.size(); index++) {
+            Set<ColumnPath> missingPaths = union.shapeOf(index).missingPaths();
+            partitioning.requireReadable(perFilePartitions.get(index), missingPaths, locations.get(index));
+        }
+    }
+
+    /**
+     * The footer statistics of one file in the types of the union. A column missing from the file holds only nulls:
+     * each leaf of it counts as many nulls as the file has rows, and a filter needing a value skips the file. A widened
+     * column has its bounds in the type of the union, the type used by the pruning of the dataset.
+     */
+    private static FileStats statsInUnion(FileSchemaUnion union, int index, FileStats footer) {
+        if (union.uniform()) {
+            return footer;
+        }
+        FileShape shape = union.shapeOf(index);
+        FileStats.Builder overrides = FileStats.builder().recordCount(footer.recordCount());
+        addOnlyNullStats(overrides, union.schema(), shape.missingPaths(), footer.recordCount());
+        addWidenedStats(overrides, shape.columns(), footer);
+        return footer.withOverrides(overrides.build());
+    }
+
+    /** A missing group has no statistics of its own; its leaves do. */
+    private static void addOnlyNullStats(
+            FileStats.Builder builder, ParquetSchema unionSchema, Set<ColumnPath> missingPaths, long recordCount) {
+        OptionalLong rows = OptionalLong.of(recordCount);
+        ColumnStatistics onlyNulls = new ColumnStatistics(Optional.empty(), Optional.empty(), rows, rows);
+        for (ColumnPath path : missingPaths) {
+            Optional<SchemaNode> node = unionSchema.find(path);
+            if (node.isPresent() && node.orElseThrow() instanceof SchemaNode.Primitive) {
+                builder.column(path, onlyNulls);
+            }
+        }
+    }
+
+    private static void addWidenedStats(FileStats.Builder builder, List<ColumnShape> columns, FileStats footer) {
+        for (ColumnShape column : columns) {
+            if (column instanceof ColumnShape.Widened(String columnName, PrimitiveKind target)) {
+                ColumnPath path = ColumnPath.of(columnName);
+                ColumnStatistics statistics = footer.columns().get(path);
+                if (statistics != null) {
+                    builder.column(path, widened(statistics, target));
+                }
+            }
+        }
+    }
+
+    private static ColumnStatistics widened(ColumnStatistics statistics, PrimitiveKind target) {
+        Optional<Value> min = statistics.min().map(value -> widened(value, target));
+        Optional<Value> max = statistics.max().map(value -> widened(value, target));
+        return new ColumnStatistics(min, max, statistics.nullCount(), statistics.valueCount());
+    }
+
+    private static Value widened(Value value, PrimitiveKind target) {
+        return switch (value) {
+            case Value.IntVal(int narrow) when target == PrimitiveKind.INT64 -> new Value.LongVal(narrow);
+            case Value.FloatVal(float narrow) when target == PrimitiveKind.DOUBLE -> new Value.DoubleVal(narrow);
+            default -> value;
+        };
     }
 
     /**

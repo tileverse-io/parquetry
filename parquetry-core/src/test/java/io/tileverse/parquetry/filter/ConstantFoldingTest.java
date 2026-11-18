@@ -34,7 +34,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.locationtech.jts.geom.Envelope;
+import org.locationtech.jts.geom.Geometry;
+import org.locationtech.jts.geom.GeometryFactory;
 
+import io.tileverse.parquetry.geo.JtsGeometryFilter;
 import io.tileverse.parquetry.internal.filter.PredicateNormalizer;
 import io.tileverse.parquetry.internal.filter.RecordLevelEvaluator;
 import io.tileverse.parquetry.schema.ColumnPath;
@@ -45,6 +49,8 @@ class ConstantFoldingTest {
     private static final ColumnPath YEAR = ColumnPath.of("year");
     private static final ColumnPath POP = ColumnPath.of("pop");
     private static final ColumnPath VALUE = ColumnPath.of("value");
+    private static final ColumnPath GEOMETRY = ColumnPath.of("geometry");
+    private static final ColumnPath TAG = ColumnPath.of("tags", "list", "element");
     private static final Map<ColumnPath, Value> YEAR_2024 = Map.of(YEAR, new Value.IntVal(2024));
 
     @Test
@@ -308,6 +314,62 @@ class ConstantFoldingTest {
         Predicate folded = ConstantFolding.fold(predicate, negativeZero, Set.of());
 
         assertThat(folded).isEqualTo(verdictOverACellHolding(-0.0, predicate));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("geometryLeaves")
+    void nullColumnUnderSpatialLeaf(Predicate predicate) {
+        Predicate folded = ConstantFolding.fold(predicate, Map.of(), Set.of(GEOMETRY));
+
+        assertThat(folded).isEqualTo(verdictOverACellHolding(null, predicate));
+    }
+
+    /** The four bbox relations and an exact geometry filter over {@code geometry}, each also negated. */
+    static Stream<Predicate> geometryLeaves() {
+        Bbox box = Bbox.of2d(0, 0, 10, 10);
+        Geometry square = new GeometryFactory().toGeometry(new Envelope(0, 10, 0, 10));
+        List<Predicate> leaves = List.of(
+                new Predicate.Spatial.BboxIntersects(GEOMETRY, box),
+                new Predicate.Spatial.BboxContains(GEOMETRY, box),
+                new Predicate.Spatial.BboxCoveredBy(GEOMETRY, box),
+                new Predicate.Spatial.BboxEquals(GEOMETRY, box),
+                Predicate.geometryFilter(JtsGeometryFilter.intersects(GEOMETRY, square)));
+        return withNegations(leaves);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("quantifiedLeaves")
+    void nullColumnUnderQuantified(Predicate predicate) {
+        Predicate folded = ConstantFolding.fold(predicate, Map.of(), Set.of(TAG));
+
+        assertThat(folded).isEqualTo(verdictOverACellHolding(null, predicate));
+    }
+
+    /** Comparisons and null checks over the elements of {@code tags} under each quantifier, each also negated. */
+    static Stream<Predicate> quantifiedLeaves() {
+        Value tag = new Value.StringVal("x");
+        List<Predicate> elementTests = List.of(
+                new Predicate.Eq(TAG, tag),
+                new Predicate.NotEq(TAG, tag),
+                new Predicate.In(TAG, List.of(tag, new Value.StringVal("y"))),
+                new Predicate.IsNull(TAG),
+                new Predicate.IsNotNull(TAG));
+        List<Predicate> leaves = new ArrayList<>();
+        for (MatchAction match : MatchAction.values()) {
+            for (Predicate elementTest : elementTests) {
+                leaves.add(new Predicate.Quantified(match, elementTest));
+            }
+        }
+        return withNegations(leaves);
+    }
+
+    private static Stream<Predicate> withNegations(List<Predicate> leaves) {
+        List<Predicate> predicates = new ArrayList<>(leaves.size() * 2);
+        for (Predicate leaf : leaves) {
+            predicates.add(leaf);
+            predicates.add(leaf.negate());
+        }
+        return predicates.stream();
     }
 
     /**

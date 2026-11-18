@@ -222,7 +222,7 @@ class IcebergScalarTypesStoreIT {
             List<String> datasets = catalog.datasets();
             assertThat(datasets).hasSize(1);
             ParquetSchema schema = catalog.dataset(datasets.get(0)).schema();
-            return FeatureTypeMapper.map(TABLE, null, schema, Optional.empty(), null);
+            return FeatureTypeMapper.map(TABLE, null, schema, Optional.empty(), null, Map.of());
         }
     }
 

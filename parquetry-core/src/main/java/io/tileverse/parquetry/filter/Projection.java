@@ -25,14 +25,16 @@ import java.util.Set;
 
 import io.tileverse.parquetry.schema.ColumnPath;
 import io.tileverse.parquetry.schema.PrimitiveKind;
+import io.tileverse.parquetry.schema.Repetition;
+import io.tileverse.parquetry.schema.SchemaNode;
 
 /**
  * The produce set of one read: which columns the read materializes, and in what order.
  *
  * <p>{@link #ALL} produces every physical leaf of the file, in schema order. {@link Of} is the explicit, ordered list
  * of {@link Column}s to produce: decode a physical column (possibly renamed, reordered, or dropped), widen one to a
- * broader primitive type, fill a constant for every row, or present an all-null typed column. The physical columns a
- * read actually decodes are derived from the produce set; constants and nulls never reach
+ * broader primitive type, fill a constant for every row, or present an all-null column of a primitive or nested type.
+ * The physical columns decoded by a read are derived from the produce set; constants and nulls never reach
  * {@link io.tileverse.parquetry.schema.ParquetSchema#project(Set)}.
  */
 public sealed interface Projection permits Projection.All, Projection.Of {
@@ -106,7 +108,7 @@ public sealed interface Projection permits Projection.All, Projection.Of {
             case Column.Physical(ColumnPath _, ColumnPath source) -> Optional.of(source);
             case Column.Promoted(ColumnPath _, ColumnPath source, PrimitiveKind _) -> Optional.of(source);
             case Column.Coalesce(ColumnPath _, ColumnPath source, Column.Coalesce.Fallback _) -> Optional.of(source);
-            case Column.Constant _, Column.Null _, Column.RowPosition _ -> Optional.empty();
+            case Column.Constant _, Column.Null _, Column.Absent _, Column.RowPosition _ -> Optional.empty();
         };
     }
 
@@ -123,6 +125,7 @@ public sealed interface Projection permits Projection.All, Projection.Of {
             permits Column.Physical,
                     Column.Constant,
                     Column.Null,
+                    Column.Absent,
                     Column.Promoted,
                     Column.RowPosition,
                     Column.Coalesce {
@@ -139,8 +142,8 @@ public sealed interface Projection permits Projection.All, Projection.Of {
         }
 
         /**
-         * Present a constant literal value for every row. Supported types are limited to what {@code ConstantVectors}
-         * renders (Int/Long/Double/Float/Bool/Date/String); any other {@link Value} kind throws loudly.
+         * Present a constant literal value for every row. The supported {@link Value} kinds are those rendered by
+         * {@code ConstantVectors.of}.
          */
         record Constant(ColumnPath name, Value value) implements Column {
             public Constant {
@@ -150,14 +153,35 @@ public sealed interface Projection permits Projection.All, Projection.Of {
         }
 
         /**
-         * Present an all-null column; {@code typeOf} selects the column's type (its value is ignored). Supported types
-         * are the same set {@code ConstantVectors} renders (Int/Long/Double/Float/Bool/Date/String); any other
-         * {@link Value} kind throws loudly.
+         * Present an all-null column; {@code typeOf} selects the column's type (its value is ignored). The supported
+         * {@link Value} kinds are those rendered by {@code ConstantVectors.ofNull}. {@link Absent} describes the type
+         * with a schema node instead.
          */
         record Null(ColumnPath name, Value typeOf) implements Column {
             public Null {
                 Objects.requireNonNull(name, "name");
                 Objects.requireNonNull(typeOf, "typeOf");
+            }
+        }
+
+        /**
+         * Present an all-null column with the type of {@code type}: a primitive of any physical and logical type, a
+         * struct, a list or a map. The produced node is {@code type} under the name of the column, optional at the top;
+         * the nodes below it are kept as given. The column has no physical source.
+         *
+         * <p>{@code name} has one segment: a missing column is a top-level column. A repeated {@code type} is rejected
+         * because a repeated node at the top is a list of values, and making it optional would change its type.
+         */
+        record Absent(ColumnPath name, SchemaNode type) implements Column {
+            public Absent {
+                Objects.requireNonNull(name, "name");
+                Objects.requireNonNull(type, "type");
+                if (name.numParts() != 1) {
+                    throw new IllegalArgumentException("an absent column is a top-level column, got " + name.dot());
+                }
+                if (type.repetition() == Repetition.REPEATED) {
+                    throw new IllegalArgumentException("an absent column cannot have a repeated type: " + name.dot());
+                }
             }
         }
 

@@ -24,6 +24,11 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -49,11 +54,16 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import io.tileverse.parquetry.geotools.data.CatalogDataStore;
 import io.tileverse.parquetry.geotools.data.NestedFixtures;
+import io.tileverse.parquetry.schema.ParquetSchemaException;
 import io.tileverse.parquetry.testkit.TestCorpus;
 
 class GeoParquetDataStoreFactoryTest {
 
     private static final String CORPUS_FILE = "geoparquet/examples/example.parquet";
+
+    private static final String ALLTYPES_FILE = "parquet-testing/data/alltypes_plain.parquet";
+
+    private static final int ALLTYPES_ROWS = 8;
 
     private static int corpusRows;
 
@@ -580,6 +590,100 @@ class GeoParquetDataStoreFactoryTest {
         } finally {
             store.dispose();
         }
+    }
+
+    @Test
+    void mergedUnionsUnrelatedFiles(@TempDir Path dir) throws Exception {
+        Path storeDir = Files.createDirectory(dir.resolve("store"));
+        Files.copy(TestCorpus.extractFile(CORPUS_FILE, dir), storeDir.resolve("countries.parquet"));
+        Files.copy(TestCorpus.extractFile(ALLTYPES_FILE, dir), storeDir.resolve("types.parquet"));
+
+        DataStore store = openStore(storeDir.toUri().toString(), Map.of());
+        try {
+            String typeName = store.getTypeNames()[0];
+            SimpleFeatureType schema = store.getSchema(typeName);
+            assertThat(schema.getDescriptor("continent")).isNotNull();
+            assertThat(schema.getDescriptor("bool_col")).isNotNull();
+            assertThat(schema.getGeometryDescriptor()).isNotNull();
+
+            List<SimpleFeature> features = features(store, typeName);
+            assertThat(features).hasSize(corpusRows + ALLTYPES_ROWS);
+            assertThat(features)
+                    .filteredOn(feature -> feature.getAttribute("bool_col") == null)
+                    .hasSize(corpusRows)
+                    .allSatisfy(country ->
+                            assertThat(country.getAttribute("continent")).isNotNull());
+            assertThat(features)
+                    .filteredOn(feature -> feature.getAttribute("bool_col") != null)
+                    .hasSize(ALLTYPES_ROWS)
+                    .allSatisfy(row -> assertThat(row.getAttribute("continent")).isNull())
+                    .allSatisfy(row -> assertThat(row.getDefaultGeometry()).isNull());
+        } finally {
+            store.dispose();
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("storeHints")
+    void conflictAddsStoreHint(String layerGrouping, String hint, @TempDir Path dir) throws Exception {
+        Path partition = Files.createDirectories(dir.resolve("release").resolve("theme=a"));
+        writeIds(partition.resolve("1.parquet"), "1");
+        writeIds(partition.resolve("2.parquet"), "'one'");
+
+        DataStore store = openStore(dir.resolve("release").toUri().toString(), Map.of("layer-grouping", layerGrouping));
+        try {
+            String typeName = store.getTypeNames()[0];
+            assertThatThrownBy(() -> store.getSchema(typeName))
+                    .isInstanceOf(ParquetSchemaException.class)
+                    .hasMessageContaining("column 'id'")
+                    .hasMessageContaining(hint);
+        } finally {
+            store.dispose();
+        }
+    }
+
+    static Stream<Arguments> storeHints() {
+        return Stream.of(
+                arguments("merged", "; to publish each file as its own layer, set 'layer-grouping' to 'file'"),
+                arguments(
+                        "partition",
+                        "; a deeper 'partition-depth', or a store with 'layer-grouping=file' at the folder of these"
+                                + " files, publishes them as separate layers"));
+    }
+
+    // A glob matching all files lists the files of other formats too: such a file is its own layer.
+    @Test
+    void otherFileNamedOnFirstUse(@TempDir Path dir) throws Exception {
+        Path release = hiveStoreDir(dir);
+        Files.writeString(release.resolve("download.sh"), "#!/bin/sh\necho download\n");
+
+        DataStore store = openStore(release.toUri() + "**/*", Map.of("layer-grouping", "partition"));
+        try {
+            assertThat(store.getTypeNames()).contains("download.sh");
+            assertThatThrownBy(() -> store.getSchema("download.sh")).hasMessageContaining("download.sh");
+        } finally {
+            store.dispose();
+        }
+    }
+
+    /** Writes one row with the column {@code id} set to the DuckDB literal {@code idLiteral}. */
+    private static void writeIds(Path target, String idLiteral) throws SQLException {
+        String quotedPath = target.toString().replace("'", "''");
+        try (Connection conn = DriverManager.getConnection("jdbc:duckdb:");
+                Statement statement = conn.createStatement()) {
+            statement.execute("COPY (SELECT " + idLiteral + " AS id) TO '" + quotedPath + "' (FORMAT PARQUET)");
+        }
+    }
+
+    private static List<SimpleFeature> features(DataStore store, String typeName) throws IOException {
+        List<SimpleFeature> features = new ArrayList<>();
+        try (SimpleFeatureIterator iterator =
+                store.getFeatureSource(typeName).getFeatures().features()) {
+            while (iterator.hasNext()) {
+                features.add(iterator.next());
+            }
+        }
+        return features;
     }
 
     /** The nested sample of {@link NestedFixtures} as {@code release/theme=a/type=x/1.parquet}. */
