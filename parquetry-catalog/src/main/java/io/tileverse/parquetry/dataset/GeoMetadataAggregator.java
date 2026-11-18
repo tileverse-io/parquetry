@@ -64,6 +64,10 @@ import io.tileverse.parquetry.schema.geo.projjson.Identifier;
  * metadata, or without a bbox for the column, could hold geometries anywhere, and leaves the aggregated bbox empty. A
  * file without the column holds none of its geometries and adds nothing.
  *
+ * <p>The geometry types of a column follow the same rule. GeoParquet reads an empty {@code geometry_types} list as
+ * unknown. When a file holding the column has no geo metadata, no entry for the column, or an empty list, the file may
+ * hold any type, and the aggregated list is empty.
+ *
  * <p>The aggregate preserves the input's GeoParquet spec version subtype (a {@code V2} input yields a {@code V2}
  * aggregate), rather than forcing every result into one version.
  */
@@ -261,17 +265,14 @@ public final class GeoMetadataAggregator {
     private static GeoColumn mergeColumn(String columnName, List<FileGeoMetadata> files) {
         FileGeoMetadata templateFile = firstFileDeclaring(columnName, files);
         GeoColumn template = templateFile.geoColumn(columnName).orElseThrow();
-        Set<String> geometryTypes = new LinkedHashSet<>();
         for (FileGeoMetadata file : files) {
-            Optional<GeoColumn> column = file.geoColumn(columnName);
-            if (column.isPresent()) {
+            if (file.geoColumn(columnName).isPresent()) {
                 requireConsistentCrsAndEncoding(columnName, templateFile, file);
-                geometryTypes.addAll(column.orElseThrow().geometryTypes());
             }
         }
         return GeoColumn.builder()
                 .encoding(template.encoding())
-                .geometryTypes(new ArrayList<>(geometryTypes))
+                .geometryTypes(typesOfFilesWithColumn(columnName, files))
                 .crs(template.crs())
                 .edges(template.edges())
                 .orientation(template.orientation())
@@ -327,6 +328,29 @@ public final class GeoMetadataAggregator {
 
     private static String describeEncoding(GeoColumn column) {
         return column.encoding().orElse("absent");
+    }
+
+    /**
+     * The union of the geometry types declared for {@code columnName} by the files holding the column, in first-seen
+     * order. Empty, meaning unknown, as soon as one of these files declares none.
+     */
+    private static List<String> typesOfFilesWithColumn(String columnName, List<FileGeoMetadata> files) {
+        Set<String> union = new LinkedHashSet<>();
+        for (FileGeoMetadata file : files) {
+            if (!file.hasColumn(columnName)) {
+                continue;
+            }
+            List<String> declared = declaredTypes(file, columnName);
+            if (declared.isEmpty()) {
+                return List.of();
+            }
+            union.addAll(declared);
+        }
+        return List.copyOf(union);
+    }
+
+    private static List<String> declaredTypes(FileGeoMetadata file, String columnName) {
+        return file.geoColumn(columnName).map(GeoColumn::geometryTypes).orElse(List.of());
     }
 
     /**
