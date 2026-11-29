@@ -50,7 +50,7 @@ class AzureStorageReadIT extends AbstractStorageReadIT {
 
     @Container
     @SuppressWarnings("resource")
-    static AzuriteContainer azurite = new AzuriteContainer("mcr.microsoft.com/azure-storage/azurite:3.37.0");
+    static AzuriteContainer azurite = new AzuriteContainer("mcr.microsoft.com/azure-storage/azurite:3.38.0");
 
     @TempDir
     static Path workDir;
