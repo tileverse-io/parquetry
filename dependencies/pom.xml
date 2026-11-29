@@ -36,11 +36,6 @@
         <version>${jackson.version}</version>
       </dependency>
       <dependency>
-        <groupId>io.opentelemetry</groupId>
-        <artifactId>opentelemetry-api</artifactId>
-        <version>${opentelemetry.version}</version>
-      </dependency>
-      <dependency>
         <groupId>io.airlift</groupId>
         <artifactId>aircompressor-v3</artifactId>
         <version>${aircompressor.version}</version>
@@ -55,8 +50,9 @@
         <artifactId>commons-compress</artifactId>
         <version>${commons-compress.version}</version>
       </dependency>
-      <!-- Pins commons-compress's commons-codec transitive to the version the GCS storage stack
-           already brings in; without the pin the dependency-convergence enforcer fails. -->
+      <!-- commons-compress, the GCS storage stack and Arrow ask for different commons-codec versions.
+           The dependency-convergence enforcer fails without a pin, and the pin must not be older than
+           any of them. 1.23.0 is the version shipped by GeoServer 3.1. -->
       <dependency>
         <groupId>commons-codec</groupId>
         <artifactId>commons-codec</artifactId>
