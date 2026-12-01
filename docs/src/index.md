@@ -8,6 +8,8 @@ Parquetry is a small library. `parquetry-core` and its dependencies add 20 jars 
 
 [Why Parquetry?](why.md) compares it with the other ways of reading Parquet from Java, and says when another tool fits better. [Getting started](getting-started.md) adds Parquetry to a Java project and runs a first filtered read.
 
+Parquetry is not related to parquetry, the public GeoParquet data bucket of Geomermaids at [parquetry.geomermaids.com](https://parquetry.geomermaids.com).
+
 ## What you can do
 
 <div class="grid cards" markdown>

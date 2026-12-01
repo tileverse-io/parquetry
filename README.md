@@ -10,6 +10,8 @@ Parquetry runs in servers, desktop applications and command line tools. GeoServe
 
 The documentation is at [parquetry.io](https://parquetry.io/).
 
+Parquetry is not related to parquetry, the public GeoParquet data bucket of Geomermaids at [parquetry.geomermaids.com](https://parquetry.geomermaids.com).
+
 ## Add the dependency
 
 Parquetry requires Java 25. Import the BOM, then declare `parquetry-core`, which reads and writes single Parquet and GeoParquet files:
