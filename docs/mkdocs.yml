@@ -143,6 +143,6 @@ extra:
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/tileverse-io/parquetry
-    - icon: fontawesome/solid/globe
+    - icon: brand/tileverse
       link: https://tileverse.io
       name: Part of the Tileverse ecosystem

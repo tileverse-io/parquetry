@@ -113,6 +113,8 @@ sed -E 's/ rx="51" ry="51"//' favicon.svg > /tmp/touch.svg
 rsvg-convert -w 180 -h 180 /tmp/touch.svg -o apple-touch-icon.png
 ```
 
+The footer links to [tileverse.io](https://tileverse.io) with the 16 pixel favicon of Tileverse, copied to `overrides/.icons/brand/tileverse.svg`. Its own background square keeps it readable on the light and the dark footer. Zensical caches the icons of `overrides/.icons/` in `.cache/` and does not watch them: after changing one, remove `.cache/` and restart `./serve.sh`.
+
 ## Writing pages
 
 The site is organized by what the reader is doing, not by module. A guide shows how to do one task. A page of the "Under the hood" section, under `src/concepts/`, explains how something works and why. Keep a page to one of the two, and link between them.
