@@ -200,7 +200,7 @@ The `<uri>` argument is a local path or a URI. Its scheme selects the storage ba
 
 `schema`, `cat`, `head`, `row-count` and `explain` read more than one file as one dataset:
 
-- For a local directory, `par` reads the `.parquet` files below it, subdirectories included. The files must have the same schema.
+- For a local directory, `par` reads the `.parquet` files below it, subdirectories included. The files can have different columns: [Multi-file datasets](../guides/datasets.md#files-with-different-columns) explains how they combine.
 - For a glob, such as `'data/*.parquet'`, `par` reads the matching files. Quote it to keep the shell from expanding it.
 - A remote URI ending in `/` is a prefix. `par` reads the `.parquet` files below it.
 - A directory or a prefix holding `metadata/*.metadata.json` is an Apache Iceberg table. `par` reads its current snapshot ([Apache Iceberg tables](../experimental/iceberg.md)).
@@ -214,7 +214,7 @@ The `<uri>` argument is a local path or a URI. Its scheme selects the storage ba
 | 0 | Success. |
 | 1 | Another error, such as a missing file or an unknown column. |
 | 2 | Wrong arguments or an unknown option. |
-| 3 | A schema error, such as two files of a directory with different schemas. |
+| 3 | A schema error, such as two files of a directory disagreeing on the type of a column. |
 | 4 | A malformed file, or a feature of the file not supported by Parquetry. |
 | 5 | A `--filter` expression rejected by `par`, such as an unsupported function. |
 

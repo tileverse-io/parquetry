@@ -116,6 +116,18 @@ public record ColumnPath(String dot) {
         return lastSeparator < 0 ? dot : dot.substring(lastSeparator + 1);
     }
 
+    /**
+     * Whether this path equals {@code ancestor} or descends from it. Segments compare whole: {@code names.primary} is
+     * below {@code names}, while {@code names2} is not.
+     */
+    public boolean isAtOrBelow(ColumnPath ancestor) {
+        String prefix = ancestor.dot;
+        if (!dot.startsWith(prefix)) {
+            return false;
+        }
+        return dot.length() == prefix.length() || dot.charAt(prefix.length()) == SEPARATOR;
+    }
+
     private static ColumnPath ofSingle(String segment) {
         requireValidSegment(segment);
         return new ColumnPath(segment);

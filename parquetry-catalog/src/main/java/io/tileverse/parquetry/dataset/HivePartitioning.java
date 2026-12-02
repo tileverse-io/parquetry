@@ -34,7 +34,7 @@ import io.tileverse.parquetry.filter.prune.FileStats;
 import io.tileverse.parquetry.format.LogicalType;
 import io.tileverse.parquetry.schema.ColumnPath;
 import io.tileverse.parquetry.schema.ParquetSchema;
-import io.tileverse.parquetry.schema.PrimitiveKind;
+import io.tileverse.parquetry.schema.ParquetSchemaException;
 import io.tileverse.parquetry.schema.Repetition;
 import io.tileverse.parquetry.schema.SchemaNode;
 
@@ -50,49 +50,59 @@ import io.tileverse.parquetry.schema.SchemaNode;
  * {@link #syntheticLeaves} yields those appended schema leaves and {@link #constantsFor} the per-file constant output
  * columns; both agree with the constant leaf materialized into a shaped batch for the same value.
  *
- * <p>A bound key whose path value cannot be parsed against its physical column type (an unparseable number, Hive's
- * null- partition sentinel, an unsupported physical kind) contributes no statistic; pruning simply does not apply to
- * that column for that file, and the catalog open still succeeds.
+ * <p>A key may be missing from the path of some files, or hold Hive's null partition
+ * ({@code __HIVE_DEFAULT_PARTITION__}). A synthetic key reads as null for such a file: {@link #nullColumns} names it,
+ * and its statistics count only nulls. A physical key may be a column of some files only. A file without the column
+ * presents the path value, parsed as the type of the column, as a constant ({@link #constantMap}). A file with neither
+ * the column nor a path value reads null, as for any column missing from a file.
+ *
+ * <p>The statistic of a key column gives its path value as both bounds, and no null count. A file holding the column
+ * may store nulls below a folder naming a value.
+ *
+ * <p>For a file holding the column, a path value contributes no statistic when it does not parse as the type of the
+ * column (an unparseable number, the null partition, an unsupported physical kind). It contributes none either when the
+ * parsed value does not have the type of the column, as for a decimal, a timestamp or a fixed-length binary column. The
+ * footer statistics of the column then apply to that file. For a file without the column, such a value fails the build
+ * of the dataset, as does a key column of another type, such as a decimal ({@link #requireReadable}).
  */
 public final class HivePartitioning {
 
-    private final Map<String, BoundColumn> boundColumns;
+    private final Map<String, BoundKey> boundKeys;
 
-    private HivePartitioning(Map<String, BoundColumn> boundColumns) {
-        this.boundColumns = boundColumns;
+    private HivePartitioning(Map<String, BoundKey> boundKeys) {
+        this.boundKeys = boundKeys;
     }
 
-    /**
-     * A bound partition key. A PHYSICAL key holds the schema column's physical {@code kind} and {@code logicalType},
-     * both needed to parse path values. A SYNTHETIC key (path-only) holds the {@link PartitionKind} inferred from its
-     * path values; {@code kind} and {@code logicalType} are unused.
-     */
-    private record BoundColumn(
-            boolean synthetic, PrimitiveKind kind, Optional<LogicalType> logicalType, PartitionKind partitionKind) {}
+    /** A bound partition key: a column of the files of the dataset, or a path-only key. */
+    private sealed interface BoundKey {
+
+        /** A key naming a top-level column of the dataset. Path values parse as the type of {@code column}. */
+        record ColumnKey(SchemaNode.Primitive column) implements BoundKey {}
+
+        /** A key found only in paths, presented as an appended column of the {@link PartitionKind} of its values. */
+        record PathOnlyKey(PartitionKind partitionKind) implements BoundKey {}
+    }
 
     /** Whether any partition key was bound (the dataset is partitioned, physically or synthetically). */
     public boolean isPartitioned() {
-        return !boundColumns.isEmpty();
+        return !boundKeys.isEmpty();
     }
 
     /** Whether any partition key is synthetic (path-only, presented as an appended column). */
     public boolean hasSynthetic() {
-        return boundColumns.values().stream().anyMatch(BoundColumn::synthetic);
+        return boundKeys.values().stream().anyMatch(BoundKey.PathOnlyKey.class::isInstance);
     }
 
     /**
      * Binds the partition keys found across {@code perFilePartitions} against {@code schema}, in first-seen key order.
-     * A key matching a top-level physical column binds physical; any other key binds synthetic from its path values.
-     *
-     * <p>A synthetic partition key is assumed present in every file of a uniform Hive tree, which the catalog's
-     * schema-by-equality requirement implies. Non-uniform trees (a key present in some files only) are not supported in
-     * this iteration.
+     * A key matching a top-level physical column binds physical; any other key binds synthetic from its path values. A
+     * key may be missing from the path of some files, and its value may be the null partition.
      */
     public static HivePartitioning bind(List<Map<String, String>> perFilePartitions, ParquetSchema schema) {
         Objects.requireNonNull(perFilePartitions, "perFilePartitions");
         Objects.requireNonNull(schema, "schema");
         List<String> orderedKeys = orderedKeys(perFilePartitions);
-        Map<String, BoundColumn> bound = new LinkedHashMap<>();
+        Map<String, BoundKey> bound = new LinkedHashMap<>();
         for (String key : orderedKeys) {
             bound.put(key, bindKey(key, schema, perFilePartitions));
         }
@@ -107,12 +117,12 @@ public final class HivePartitioning {
         return new ArrayList<>(keys);
     }
 
-    private static BoundColumn bindKey(String key, ParquetSchema schema, List<Map<String, String>> perFilePartitions) {
+    private static BoundKey bindKey(String key, ParquetSchema schema, List<Map<String, String>> perFilePartitions) {
         Optional<SchemaNode> node = schema.find(ColumnPath.of(key));
         if (node.isPresent()) {
             return bindAgainstExistingColumn(key, node.get());
         }
-        return bindSynthetic(key, perFilePartitions);
+        return bindPathOnly(key, perFilePartitions);
     }
 
     /**
@@ -120,10 +130,9 @@ public final class HivePartitioning {
      * existing column (a group or a repeated primitive) cannot be a partition column, and appending a synthetic leaf of
      * the same name would yield two top-level columns named identically; this is rejected.
      */
-    private static BoundColumn bindAgainstExistingColumn(String key, SchemaNode node) {
+    private static BoundKey bindAgainstExistingColumn(String key, SchemaNode node) {
         if (isTopLevelPhysical(node)) {
-            SchemaNode.Primitive primitive = (SchemaNode.Primitive) node;
-            return new BoundColumn(false, primitive.kind(), primitive.logicalType(), null);
+            return new BoundKey.ColumnKey((SchemaNode.Primitive) node);
         }
         throw new IllegalStateException(
                 "hive partition key '" + key + "' collides with a non-scalar column of the same name");
@@ -133,32 +142,21 @@ public final class HivePartitioning {
         return node instanceof SchemaNode.Primitive primitive && primitive.repetition() != Repetition.REPEATED;
     }
 
-    private static BoundColumn bindSynthetic(String key, List<Map<String, String>> perFilePartitions) {
-        List<String> values = valuesOf(key, perFilePartitions);
-        rejectNullPartition(values);
-        PartitionKind partitionKind = PartitionTypeInference.inferConsistent(values);
-        return new BoundColumn(true, null, Optional.empty(), partitionKind);
-    }
-
     /**
-     * Typed-null path-only columns are not supported yet: a synthetic column inferred from path values has no physical
-     * column whose type could give the null a meaning, and treating the sentinel as a literal string would silently
-     * invert {@code IS NULL}. Fail fast instead.
+     * Binds a path-only key. Its type comes from its values, without the null partitions. A key without values is a
+     * string.
      */
-    private static void rejectNullPartition(List<String> values) {
-        for (String value : values) {
-            if (PartitionValueParser.isNullPartition(value)) {
-                throw new IllegalStateException("hive null partitions (" + PartitionValueParser.HIVE_NULL_PARTITION
-                        + ") are not supported for path-only columns yet");
-            }
-        }
+    private static BoundKey bindPathOnly(String key, List<Map<String, String>> perFilePartitions) {
+        List<String> values = nonNullValuesOf(key, perFilePartitions);
+        PartitionKind partitionKind = PartitionTypeInference.inferConsistent(values);
+        return new BoundKey.PathOnlyKey(partitionKind);
     }
 
-    private static List<String> valuesOf(String key, List<Map<String, String>> perFilePartitions) {
+    private static List<String> nonNullValuesOf(String key, List<Map<String, String>> perFilePartitions) {
         List<String> values = new ArrayList<>();
         for (Map<String, String> partitions : perFilePartitions) {
             String value = partitions.get(key);
-            if (value != null) {
+            if (!isNull(value)) {
                 values.add(value);
             }
         }
@@ -168,9 +166,9 @@ public final class HivePartitioning {
     /** The appended schema leaves for the synthetic keys, in key order. */
     public List<SchemaNode.Primitive> syntheticLeaves() {
         List<SchemaNode.Primitive> leaves = new ArrayList<>();
-        for (Map.Entry<String, BoundColumn> entry : boundColumns.entrySet()) {
-            if (entry.getValue().synthetic()) {
-                leaves.add(syntheticLeaf(entry.getKey(), entry.getValue().partitionKind()));
+        for (Map.Entry<String, BoundKey> entry : boundKeys.entrySet()) {
+            if (entry.getValue() instanceof BoundKey.PathOnlyKey(PartitionKind partitionKind)) {
+                leaves.add(syntheticLeaf(entry.getKey(), partitionKind));
             }
         }
         return leaves;
@@ -204,80 +202,199 @@ public final class HivePartitioning {
     }
 
     /**
-     * Exact ({@code min == max}) pruning stats for one file from its path {@code partitionValues} and
-     * {@code recordCount}. A physical value that does not parse against its bound column type contributes no stat; a
-     * synthetic value contributes its coerced constant.
+     * Pruning stats for one file from its path {@code partitionValues} and {@code recordCount}. A path value gives an
+     * exact ({@code min == max}) stat: a synthetic value its coerced constant, a physical value its value parsed as the
+     * type of the column. A physical value that does not parse, or parses to a value of another type, contributes no
+     * stat; the footer statistics of the column then apply. The stat of a physical value has no null count, because the
+     * file may store nulls in the column. A synthetic key without a value for the file counts only nulls.
      */
     public FileStats fileStats(Map<String, String> partitionValues, long recordCount) {
         FileStats.Builder builder = FileStats.builder().recordCount(recordCount);
-        for (Map.Entry<String, String> entry : partitionValues.entrySet()) {
-            addColumnStat(builder, entry.getKey(), entry.getValue(), recordCount);
+        for (Map.Entry<String, BoundKey> entry : boundKeys.entrySet()) {
+            String rawValue = partitionValues.get(entry.getKey());
+            Optional<ColumnStatistics> statistics = statisticsOf(entry.getValue(), rawValue, recordCount);
+            ColumnPath path = ColumnPath.of(entry.getKey());
+            statistics.ifPresent(columnStatistics -> builder.column(path, columnStatistics));
         }
         return builder.build();
     }
 
-    private void addColumnStat(FileStats.Builder builder, String key, String rawValue, long recordCount) {
-        BoundColumn column = boundColumns.get(key);
-        if (column == null) {
-            return;
-        }
-        Optional<Value> value = column.synthetic()
-                ? Optional.of(coerce(column, rawValue))
-                : PartitionValueParser.parse(rawValue, column.kind(), column.logicalType());
-        value.ifPresent(parsed -> builder.column(
-                ColumnPath.of(key),
-                new ColumnStatistics(
-                        Optional.of(parsed), Optional.of(parsed), OptionalLong.of(0), OptionalLong.of(recordCount))));
+    private static Optional<ColumnStatistics> statisticsOf(BoundKey key, String rawValue, long recordCount) {
+        return switch (key) {
+            case BoundKey.ColumnKey(SchemaNode.Primitive column) ->
+                typedPathValue(column, rawValue).map(value -> keyColumnStatistics(value, recordCount));
+            case BoundKey.PathOnlyKey(PartitionKind partitionKind) ->
+                Optional.of(pathOnlyStatistics(partitionKind, rawValue, recordCount));
+        };
     }
 
-    /** The constant output columns for the synthetic keys present in {@code partitionValues}, in key order. */
+    /**
+     * The path value of a key column, when it parses as a value with the type of the column. The path value 12 of a
+     * DECIMAL(9,2) column parses as the integer 12, while the file stores 1200: such a value gives no statistic.
+     */
+    private static Optional<Value> typedPathValue(SchemaNode.Primitive column, String rawValue) {
+        Optional<Value> parsed = parse(column, rawValue);
+        return parsed.filter(value -> hasTypeOf(value, column));
+    }
+
+    private static ColumnStatistics pathOnlyStatistics(PartitionKind partitionKind, String rawValue, long recordCount) {
+        if (isNull(rawValue)) {
+            return onlyNullStatistics(recordCount);
+        }
+        return exactStatistics(coerce(partitionKind, rawValue), recordCount);
+    }
+
+    /** The statistics of a key column from its path value. The file may store nulls: the null count is unknown. */
+    private static ColumnStatistics keyColumnStatistics(Value value, long recordCount) {
+        OptionalLong unknownNulls = OptionalLong.empty();
+        return new ColumnStatistics(Optional.of(value), Optional.of(value), unknownNulls, OptionalLong.of(recordCount));
+    }
+
+    private static ColumnStatistics exactStatistics(Value value, long recordCount) {
+        return new ColumnStatistics(
+                Optional.of(value), Optional.of(value), OptionalLong.of(0), OptionalLong.of(recordCount));
+    }
+
+    private static ColumnStatistics onlyNullStatistics(long recordCount) {
+        OptionalLong rows = OptionalLong.of(recordCount);
+        return new ColumnStatistics(Optional.empty(), Optional.empty(), rows, rows);
+    }
+
+    /**
+     * Rejects a path value standing for a column missing from the file, when the file could not present it. The value
+     * must parse as the type of the column, and the constant read from it must have that type: a plain number, a
+     * boolean, a date or a string. A decimal, a timestamp or a binary column cannot take its value from a path. A date
+     * must lie within the days of INT32 stored by a DATE column.
+     *
+     * @param partitionValues the path values of the file
+     * @param missingColumns the columns of the dataset missing from the file
+     * @param location the location of the file, used in the message
+     * @throws ParquetSchemaException naming the key, the type of the column and the file
+     */
+    public void requireReadable(Map<String, String> partitionValues, Set<ColumnPath> missingColumns, String location) {
+        for (Map.Entry<String, BoundKey> entry : boundKeys.entrySet()) {
+            String key = entry.getKey();
+            String rawValue = partitionValues.get(key);
+            if (entry.getValue() instanceof BoundKey.ColumnKey(SchemaNode.Primitive column)
+                    && fillsMissingColumn(key, missingColumns, rawValue)) {
+                requirePathConstant(key, column, rawValue, location);
+            }
+        }
+    }
+
+    private static void requirePathConstant(String key, SchemaNode.Primitive column, String rawValue, String location) {
+        String type = FileSchemaUnion.describeType(column);
+        Optional<Value> value = parse(column, rawValue);
+        if (value.isEmpty()) {
+            throw new ParquetSchemaException("hive key '%s' of '%s' has the value '%s', which does not parse as %s"
+                    .formatted(key, location, rawValue, type));
+        }
+        Value constant = value.orElseThrow();
+        if (!hasTypeOf(constant, column)) {
+            throw new ParquetSchemaException("hive key '%s' of type %s cannot take its value from the path of '%s'"
+                    .formatted(key, type, location));
+        }
+        if (isDateBeyondInt32(constant)) {
+            throw new ParquetSchemaException(
+                    "hive key '%s' of '%s' has the value '%s', which lies beyond the dates of %s"
+                            .formatted(key, location, rawValue, type));
+        }
+    }
+
+    /**
+     * Whether the column leaf of a constant has the type of {@code column}. The annotation of a plain signed integer
+     * counts as no annotation, as in the union of file schemas ({@link FileSchemaUnion#isPlainSignedInteger}).
+     */
+    private static boolean hasTypeOf(Value constant, SchemaNode.Primitive column) {
+        ConstantLeaves.LeafType leaf = ConstantLeaves.kindAndLogicalType(constant);
+        return leaf.kind() == column.kind() && leaf.logicalType().equals(comparedAnnotation(column));
+    }
+
+    /** Whether a constant is a date beyond the days of INT32 stored by a DATE column. A read of it would fail. */
+    private static boolean isDateBeyondInt32(Value constant) {
+        if (!(constant instanceof Value.DateVal(LocalDate date))) {
+            return false;
+        }
+        long epochDay = date.toEpochDay();
+        return epochDay != (int) epochDay;
+    }
+
+    private static Optional<LogicalType> comparedAnnotation(SchemaNode.Primitive column) {
+        if (FileSchemaUnion.isPlainSignedInteger(column)) {
+            return Optional.empty();
+        }
+        return column.logicalType();
+    }
+
+    /** The constant output columns for the synthetic keys with a value in {@code partitionValues}, in key order. */
     public List<ConstantColumn> constantsFor(Map<String, String> partitionValues) {
         List<ConstantColumn> constants = new ArrayList<>();
-        for (Map.Entry<String, BoundColumn> entry : boundColumns.entrySet()) {
-            String key = entry.getKey();
-            BoundColumn column = entry.getValue();
-            if (column.synthetic() && partitionValues.containsKey(key)) {
-                Value value = coerce(column, partitionValues.get(key));
-                constants.add(new ConstantColumn(ColumnPath.of(key), value));
+        for (Map.Entry<String, BoundKey> entry : boundKeys.entrySet()) {
+            String rawValue = partitionValues.get(entry.getKey());
+            if (entry.getValue() instanceof BoundKey.PathOnlyKey(PartitionKind partitionKind) && !isNull(rawValue)) {
+                Value value = coerce(partitionKind, rawValue);
+                constants.add(new ConstantColumn(ColumnPath.of(entry.getKey()), value));
             }
         }
         return constants;
     }
 
-    /** The synthetic columns of {@code partitionValues} mapped to their coerced constant value. */
-    public Map<ColumnPath, Value> constantMap(Map<String, String> partitionValues) {
+    /**
+     * The constant columns of one file: its synthetic keys with a value (see {@link #constantsFor}), and its key
+     * columns missing from the file with a value in the path. The path value of a key column is parsed as the type of
+     * the column; the build of the dataset checked that it parses ({@link #requireReadable}).
+     *
+     * @param partitionValues the path values of the file
+     * @param missingColumns the columns of the dataset missing from the file
+     */
+    public Map<ColumnPath, Value> constantMap(Map<String, String> partitionValues, Set<ColumnPath> missingColumns) {
         Map<ColumnPath, Value> constants = new LinkedHashMap<>();
         for (ConstantColumn constant : constantsFor(partitionValues)) {
             constants.put(constant.path(), constant.value());
         }
+        for (Map.Entry<String, BoundKey> entry : boundKeys.entrySet()) {
+            String key = entry.getKey();
+            String rawValue = partitionValues.get(key);
+            if (entry.getValue() instanceof BoundKey.ColumnKey(SchemaNode.Primitive column)
+                    && fillsMissingColumn(key, missingColumns, rawValue)) {
+                parse(column, rawValue).ifPresent(value -> constants.put(ColumnPath.of(key), value));
+            }
+        }
         return constants;
     }
 
-    /** The paths of every synthetic column. */
-    public Set<ColumnPath> syntheticPaths() {
-        Set<ColumnPath> paths = new LinkedHashSet<>();
-        for (Map.Entry<String, BoundColumn> entry : boundColumns.entrySet()) {
-            if (entry.getValue().synthetic()) {
-                paths.add(ColumnPath.of(entry.getKey()));
-            }
-        }
-        return paths;
-    }
-
     /**
-     * The synthetic columns whose value is SQL null for this file. Always empty today: an odd or sentinel path value is
-     * non-numeric, which degrades the whole column to STRING through inference and yields a literal string, never a
-     * null. This is a reserved hook, not a limitation: it feeds the constant-folding null-column API ({@code nulls}),
-     * the same machinery a future schema-evolution / Iceberg field-id read path reuses to inject a typed-null column
-     * for a field that is absent from a file.
+     * The synthetic columns whose value is null for a file: the keys missing from its path, and the keys holding the
+     * null partition.
      */
     public Set<ColumnPath> nullColumns(Map<String, String> partitionValues) {
         Objects.requireNonNull(partitionValues, "partitionValues");
-        return Set.of();
+        Set<ColumnPath> nulls = new LinkedHashSet<>();
+        for (Map.Entry<String, BoundKey> entry : boundKeys.entrySet()) {
+            String rawValue = partitionValues.get(entry.getKey());
+            if (entry.getValue() instanceof BoundKey.PathOnlyKey && isNull(rawValue)) {
+                nulls.add(ColumnPath.of(entry.getKey()));
+            }
+        }
+        return nulls;
     }
 
-    private static Value coerce(BoundColumn column, String rawValue) {
-        return switch (column.partitionKind()) {
+    /** Whether the path value of a key column stands for that column, missing from the file. */
+    private static boolean fillsMissingColumn(String key, Set<ColumnPath> missingColumns, String rawValue) {
+        return !isNull(rawValue) && missingColumns.contains(ColumnPath.of(key));
+    }
+
+    /** Whether a file has no value for a key. The key is then missing from its path, or holds the null partition. */
+    private static boolean isNull(String rawValue) {
+        return rawValue == null || PartitionValueParser.isNullPartition(rawValue);
+    }
+
+    private static Optional<Value> parse(SchemaNode.Primitive column, String rawValue) {
+        return PartitionValueParser.parse(rawValue, column.kind(), column.logicalType());
+    }
+
+    private static Value coerce(PartitionKind partitionKind, String rawValue) {
+        return switch (partitionKind) {
             case LONG -> new Value.LongVal(Long.parseLong(rawValue));
             case DOUBLE -> new Value.DoubleVal(Double.parseDouble(rawValue));
             case DATE -> new Value.DateVal(LocalDate.parse(rawValue));

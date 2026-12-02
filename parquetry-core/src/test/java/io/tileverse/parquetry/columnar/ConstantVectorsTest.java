@@ -25,15 +25,41 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 
 import io.tileverse.parquetry.filter.Value;
+import io.tileverse.parquetry.format.LogicalType;
+import io.tileverse.parquetry.schema.PrimitiveKind;
+import io.tileverse.parquetry.schema.Repetition;
+import io.tileverse.parquetry.schema.SchemaNode;
 import io.tileverse.parquetry.schema.UuidConverter;
 import io.tileverse.parquetry.testsupport.VectorArrays;
 
 class ConstantVectorsTest {
+
+    @Test
+    void nullFormOfPlainTypes() {
+        SchemaNode unshredded = variant(binaryLeaf("metadata"), binaryLeaf("value"));
+        SchemaNode struct = group("s", Optional.empty(), binaryLeaf("name"), unshredded);
+
+        assertThat(ConstantVectors.hasNullForm(binaryLeaf("x"))).isTrue();
+        assertThat(ConstantVectors.hasNullForm(unshredded)).isTrue();
+        assertThat(ConstantVectors.hasNullForm(struct)).isTrue();
+    }
+
+    @Test
+    void noNullFormOfShreddedVariant() {
+        SchemaNode shredded = variant(binaryLeaf("metadata"), binaryLeaf("value"), binaryLeaf("typed_value"));
+        SchemaNode struct = group("s", Optional.empty(), binaryLeaf("name"), shredded);
+
+        assertThat(ConstantVectors.hasNullForm(shredded)).isFalse();
+        assertThat(ConstantVectors.hasNullForm(struct)).isFalse();
+    }
 
     @Test
     void fillsIntConstant() {
@@ -195,5 +221,18 @@ class ConstantVectorsTest {
         assertThat(vector).isInstanceOf(LongVector.class);
         assertThat(vector.isNull(0)).isTrue();
         assertThat(vector.isNull(2)).isTrue();
+    }
+
+    private static SchemaNode variant(SchemaNode... children) {
+        return group("v", Optional.of(new LogicalType.Variant()), children);
+    }
+
+    private static SchemaNode group(String name, Optional<LogicalType> logicalType, SchemaNode... children) {
+        return new SchemaNode.Group(name, Repetition.OPTIONAL, List.of(children), logicalType, -1);
+    }
+
+    private static SchemaNode binaryLeaf(String name) {
+        return new SchemaNode.Primitive(
+                name, Repetition.OPTIONAL, PrimitiveKind.BYTE_ARRAY, OptionalInt.empty(), Optional.empty(), -1);
     }
 }

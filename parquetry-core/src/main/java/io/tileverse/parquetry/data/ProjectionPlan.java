@@ -148,7 +148,7 @@ final class ProjectionPlan {
                         Projection.Column.Coalesce.Fallback _)
                 when !name.equals(source) -> leaves.add(OutputBatches.rowPositionLeaf(name.name(), -1));
                 default -> {
-                    // physical, promoted, constant and null columns, and a coalesce under its source name,
+                    // physical, promoted, constant, null and absent columns, and a coalesce under its source name,
                     // synthesize nothing
                 }
             }
@@ -188,7 +188,7 @@ final class ProjectionPlan {
                     Projection.Column.Coalesce.Fallback fallback) ->
                 byName.put(name, coalesceColumn(fileSchema, name, sourceColumn, fallback));
             default -> {
-                // physical, constant, null, and promoted columns synthesize nothing
+                // physical, constant, null, absent and promoted columns synthesize nothing
             }
         }
     }

@@ -26,8 +26,8 @@ import io.tileverse.parquetry.io.ByteRangeSource;
 import io.tileverse.parquetry.schema.ParquetSchema;
 
 /**
- * Builds a {@link FilesetDataset} directly over borrowed byte sources, mirroring what the catalog assembles (schema
- * from the first file, footer statistics per file, Hive overrides), which lets a test inject the pool, budget and
+ * Builds a {@link FilesetDataset} directly over borrowed byte sources, mirroring what the catalog assembles (the union
+ * of the file schemas, footer statistics per file, Hive overrides), which lets a test inject the pool, budget and
  * fan-out width that the catalog's default-runtime open does not expose. The caller owns and closes the sources.
  */
 final class TestFilesetDatasets {
@@ -51,17 +51,16 @@ final class TestFilesetDatasets {
             List<Map<String, String>> perFilePartitions,
             List<String> locations,
             OpenOptions openOptions) {
-        ParquetSchema unifiedSchema = null;
+        List<ParquetSchema> fileSchemas = new ArrayList<>(sources.size());
         List<FileStats> footerStats = new ArrayList<>(sources.size());
         for (ByteRangeSource source : sources) {
             ParquetSource one = ParquetSource.open(source, openOptions);
-            if (unifiedSchema == null) {
-                unifiedSchema = one.schema();
-            }
+            fileSchemas.add(one.schema());
             footerStats.add(one.fileStats());
         }
-        HivePartitioning partitioning = HivePartitioning.bind(perFilePartitions, unifiedSchema);
-        ParquetSchema augmentedSchema = unifiedSchema.withAppendedLeaves(partitioning.syntheticLeaves());
+        FileSchemaUnion union = FileSchemaUnion.of(fileSchemas, locations);
+        HivePartitioning partitioning = HivePartitioning.bind(perFilePartitions, union.schema());
+        ParquetSchema augmentedSchema = union.schema().withAppendedLeaves(partitioning.syntheticLeaves());
         List<FileStats> stats = new ArrayList<>(sources.size());
         for (int index = 0; index < sources.size(); index++) {
             FileStats footer = footerStats.get(index);
@@ -80,14 +79,6 @@ final class TestFilesetDatasets {
         Optional<ParquetSource> singleFile =
                 sources.size() == 1 ? Optional.of(ParquetSource.open(sources.get(0), openOptions)) : Optional.empty();
         return new FilesetDataset(
-                name,
-                unifiedSchema,
-                singleFile,
-                context,
-                sources,
-                locations,
-                capabilities,
-                Optional.empty(),
-                openOptions);
+                name, union, singleFile, context, sources, locations, capabilities, Optional.empty(), openOptions);
     }
 }

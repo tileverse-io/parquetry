@@ -18,6 +18,7 @@ package io.tileverse.parquetry.geotools.data;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.Optional;
 
 import org.geotools.api.feature.simple.SimpleFeatureType;
@@ -63,7 +64,7 @@ class GeoParquetCrsResolutionIT {
             ParquetSource ds = ParquetSource.open(src);
             Optional<GeoParquetMetadata> geo =
                     Optional.of(GeoParquetMetadata.parse(ds.keyValueMetadata().get("geo")));
-            FeatureTypeMapper.Mapping mapping = FeatureTypeMapper.map(fixture, null, ds.schema(), geo, null);
+            FeatureTypeMapper.Mapping mapping = FeatureTypeMapper.map(fixture, null, ds.schema(), geo, null, Map.of());
             SimpleFeatureType ft = mapping.featureType();
             org.geotools.api.referencing.crs.CoordinateReferenceSystem crs = ft.getCoordinateReferenceSystem();
 

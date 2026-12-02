@@ -17,7 +17,7 @@ The STAC GeoParquet and Iceberg stores of Parquetry are not ready for production
 
 The guide [GeoParquet through the REST API](https://geoserver.org/geoserver-cloud/user-guide/geoparquet-rest-api/) creates a workspace, a "Parquet" store and its layers with `curl`. The store points at a file, a directory or a glob of files, on a local volume, an HTTP server, Amazon S3 or an S3-compatible service, Azure Blob Storage or Google Cloud Storage. Its layers are read-only.
 
-The store has the parameters of [the GeoTools data store](geotools-datastore.md#connection-parameters): `geoparquet` for the location, `layer-grouping` to publish a directory as one layer or one layer per file, `fid` for the feature ids, and the `storage.*` parameters of the backend. The byte ranges read from remote storage are cached in memory by default.
+The store takes the parameters of [the GeoTools data store](geotools-datastore.md#connection-parameters). `geoparquet` is the location. `layer-grouping` publishes a directory as one layer, one layer per file or one layer per Hive partition, and `partition-depth` sets how many partition levels to split on. `fid` names the feature id column, and the `storage.*` parameters configure the backend. The byte ranges read from remote storage are cached in memory by default.
 
 The filters of WMS and WFS requests on these layers run inside the read, which skips the parts of the files unable to match ([Filters pushed into the read](geotools-datastore.md#filters-pushed-into-the-read)). Files sorted by location, with a page index and bounding box columns, filter best ([Lay out files for selective queries](../guides/file-layout.md)).
 

@@ -18,10 +18,15 @@ package io.tileverse.parquetry.filter;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.util.Optional;
+import java.util.OptionalInt;
+
 import org.junit.jupiter.api.Test;
 
 import io.tileverse.parquetry.schema.ColumnPath;
 import io.tileverse.parquetry.schema.PrimitiveKind;
+import io.tileverse.parquetry.schema.Repetition;
+import io.tileverse.parquetry.schema.SchemaNode;
 
 class ProjectionColumnTest {
 
@@ -55,5 +60,29 @@ class ProjectionColumnTest {
         assertThatThrownBy(() -> new Projection.Column.Promoted(x, n, null)).isInstanceOf(NullPointerException.class);
         assertThatThrownBy(() -> new Projection.Column.Null(x, null)).isInstanceOf(NullPointerException.class);
         assertThatThrownBy(() -> new Projection.Column.RowPosition(null, 0L)).isInstanceOf(NullPointerException.class);
+    }
+
+    @Test
+    void absentNameIsTopLevel() {
+        ColumnPath nested = ColumnPath.of("s", "a");
+        SchemaNode.Primitive type = int32(Repetition.OPTIONAL);
+
+        assertThatThrownBy(() -> new Projection.Column.Absent(nested, type))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("s.a");
+    }
+
+    @Test
+    void absentTypeIsNotRepeated() {
+        ColumnPath name = ColumnPath.of("x");
+        SchemaNode.Primitive type = int32(Repetition.REPEATED);
+
+        assertThatThrownBy(() -> new Projection.Column.Absent(name, type))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("repeated");
+    }
+
+    private static SchemaNode.Primitive int32(Repetition repetition) {
+        return new SchemaNode.Primitive("x", repetition, PrimitiveKind.INT32, OptionalInt.empty(), Optional.empty(), 1);
     }
 }

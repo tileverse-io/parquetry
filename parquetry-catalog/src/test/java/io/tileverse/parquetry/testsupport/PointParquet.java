@@ -41,6 +41,7 @@ import io.tileverse.parquetry.schema.ParquetSchema;
 import io.tileverse.parquetry.schema.PrimitiveKind;
 import io.tileverse.parquetry.schema.Repetition;
 import io.tileverse.parquetry.schema.SchemaNode;
+import io.tileverse.parquetry.schema.geo.ParquetCrs;
 
 /**
  * Writes single-column Parquet files holding 2D {@code POINT(x y)} geometries through the parquetry columnar writer,
@@ -106,9 +107,20 @@ public final class PointParquet {
      * @return {@code file}, for caller convenience
      */
     public static Path writePointsWithoutGeoMetadata(Path file, String column, double[][] points) throws Exception {
+        return writePointsWithoutGeoMetadata(file, column, Optional.empty(), points);
+    }
+
+    /**
+     * Writes the same file as {@link #writePointsWithoutGeoMetadata(Path, String, double[][])}, with {@code crs} in the
+     * native {@code GEOMETRY} annotation of the leaf. The annotation is then the only place holding the CRS.
+     *
+     * @return {@code file}, for caller convenience
+     */
+    public static Path writePointsWithoutGeoMetadata(
+            Path file, String column, Optional<ParquetCrs> crs, double[][] points) throws Exception {
         ColumnPath geometry = ColumnPath.of(column);
-        ParquetSchema schema = flatGeometrySchema(column)
-                .withLogicalTypes(Map.of(geometry, new LogicalType.Geometry(Optional.empty())));
+        ParquetSchema schema =
+                flatGeometrySchema(column).withLogicalTypes(Map.of(geometry, new LogicalType.Geometry(crs)));
         WriteOptions options = WriteOptions.builder().tempDir(file.getParent()).build();
         try (ParquetFileWriter writer = ParquetFileWriter.create(Files.newOutputStream(file), schema, options)) {
             writer.writeBatch(pointBatch(schema, column, points));

@@ -1,6 +1,6 @@
 # Multi-file datasets
 
-You have a directory, a bucket prefix or a Hive-partitioned tree of Parquet files sharing one schema, and want to query them as one table. `parquetry-catalog` reads them as one dataset: one count, one stream of rows, and the files unable to match the filter left unopened. This guide reads a directory of two files, then shows remote files, partitions, and one dataset per file.
+You have a directory, a bucket prefix or a Hive-partitioned tree of Parquet files, and want to query them as one table. `parquetry-catalog` reads them as one dataset: one count, one stream of rows, and the files unable to match the filter left unopened. This guide reads a directory of two files, then shows remote files, partitions, files with different columns, and one dataset per file or per partition.
 
 It needs `parquetry-catalog`, with the BOM imported as in [Getting started](../getting-started.md#add-the-dependency):
 
@@ -67,7 +67,7 @@ Santiago
 - The dataset has the read methods of a single file: `read`, `readBatches`, `count`, `bounds` and `explain`, with the same predicates, projections and read options.
 - Closing the catalog closes the files and the source.
 
-The files must have equal schemas. A file with another schema fails `dataset(name)` with a `ParquetSchemaException` naming the two files.
+The two files here have the same columns, but they do not have to: see [Files with different columns](#files-with-different-columns).
 
 A read drains up to eight files at once, and the rows of different files come in no fixed order.
 
@@ -128,13 +128,39 @@ country=AR/part-0.parquet                SKIP               2   Eq country: valu
 country=UY/part-0.parquet                KEEP               2   kept
 ```
 
-The files of the sample have no `country` column. The dataset then adds one, after the columns of the files. For the rows of a file, the added column holds the value written in the path of that file. Its type comes from the values in the paths: whole numbers, decimal numbers, dates written as `yyyy-MM-dd`, or strings otherwise. A file with a `country` column of its own keeps it, and the path value prunes that column.
+The files of the sample have no `country` column. The dataset then adds one, after the columns of the files. For the rows of a file, the added column holds the value written in the path of that file. Its type comes from the values in the paths: whole numbers, decimal numbers, dates written as `yyyy-MM-dd`, or strings otherwise. Rows read null in this column when the path of their file has no `country=` folder, or has the folder `country=__HIVE_DEFAULT_PARTITION__`.
 
-Such an added column cannot hold null partitions: a path segment `country=__HIVE_DEFAULT_PARTITION__` fails `dataset(name)` with an `IllegalStateException`.
+Some files may already store a `country` column. The dataset then keeps the type of that column, and still uses the path values to skip files. Files without the column take the value from their path, parsed as that type. This works for boolean, integer, floating-point, date and string columns. For other types, such as a decimal, `dataset(name)` fails when a file lacks the column.
+
+`key=value` folders above the listed directory count as partitions too: listing `cities/country=UY/` still gives the `country` column. File names never do: `country=UY.parquet` is a file, not a partition.
+
+## Files with different columns
+
+The files of a dataset can have different columns. The dataset has the union of their top-level columns, matched by exact name, case included. Rows read null for the columns missing from their file. This holds for struct, list and map columns too.
+
+Suppose `part-1.parquet` of the first sample also had a `population` column. The dataset would have three columns, `id`, `name` and `population`, and Rosario and Montevideo would read null for `population`. Filters see that null too: `col("population").gt(1000000L)` skips `part-0.parquet` without opening it, and `col("population").isNull()` keeps its two rows.
+
+Columns with the same name must have the same type. Plain numbers are the exception: `INT32` with `INT64` reads as `INT64`, and `FLOAT` with `DOUBLE` reads as `DOUBLE`. Dates, decimals, times and unsigned integers never widen, and structs must have the same fields in the same order. Any other difference makes `dataset(name)` throw a `ParquetSchemaException`, with a message naming the column, the two types and one file of each.
+
+GeoParquet files must also agree on the primary geometry column, and on the coordinate reference system, the encoding and the edges of each geometry column. Files without the geometry column are exempt.
+
+DuckDB reads such files with `read_parquet(..., union_by_name = true)`. Parquetry is stricter. Names match exactly, structs do not merge field by field, and a type difference other than the two widenings is an error, where DuckDB falls back to a wider type such as text.
 
 ## One dataset per file
 
-`FilesetCatalog.openPerFile(files)` makes each listed file a dataset of its own, named after the file without its extension. The files need not share a schema. Over a directory holding `rivers.parquet` and `lakes.parquet`, `catalog.datasets()` returns `[lakes, rivers]`.
+`FilesetCatalog.openPerFile(files)` makes each listed file its own dataset, named after the file without its extension. The files need not share a schema. Over a directory holding `rivers.parquet` and `lakes.parquet`, `catalog.datasets()` returns `[lakes, rivers]`.
+
+## One dataset per partition
+
+`FilesetCatalog.openPerPartition(files, partitionDepth)` makes each Hive partition its own dataset. The files below the same `key=value` folders are merged, and can have [different columns](#files-with-different-columns). The dataset is named after those folders, as a valid XML name: `theme=buildings/type=building/` becomes `theme_buildings_type_building`. Files outside any `key=value` folder become datasets too, named after the file.
+
+`partitionDepth` limits the split to the first levels of the tree:
+
+- `OptionalInt.empty()` splits on all levels.
+- `OptionalInt.of(1)` splits on the first level only. `theme=buildings/` is the dataset `theme_buildings`, holding the files of all its `type=` folders. `type` is then a column, and a filter on it skips the files of the other types.
+- `OptionalInt.of(0)` does not split. The partitioned files below the same folder form one dataset, named after that folder.
+
+Opening the catalog reads no file. `dataset(name)` reads the footers of that partition only.
 
 ## Where to go next
 

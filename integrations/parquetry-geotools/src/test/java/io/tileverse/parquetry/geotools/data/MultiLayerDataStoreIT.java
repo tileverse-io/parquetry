@@ -75,20 +75,20 @@ class MultiLayerDataStoreIT {
     }
 
     @Test
-    void heterogeneousDirectoryWithoutLayersParamFailsOnAccess(@TempDir Path dir) throws Exception {
+    void mergedTypeConflictFailsOnAccess(@TempDir Path dir) throws Exception {
         writeCities(dir.resolve("ne_cities.parquet"), 3);
-        writeRivers(dir.resolve("ne_rivers.parquet"), 4);
+        writeRiversWithTextIds(dir.resolve("ne_rivers.parquet"), 4);
 
         Map<String, Object> params = storeParams(dir, null);
         GeoParquetDataStoreFactory factory = new GeoParquetDataStoreFactory();
         // The merged catalog resolves its dataset lazily: the store opens on the listing alone and the
-        // schema mismatch reports on the first layer access, naming the files and the parameter that
+        // type conflict reports on the first layer access, naming the files and the parameter that
         // publishes each file as its own layer.
         DataStore store = factory.createDataStore(params);
         try {
             String typeName = store.getTypeNames()[0];
             assertThatThrownBy(() -> store.getSchema(typeName))
-                    .hasStackTraceContaining("do not share a schema")
+                    .hasStackTraceContaining("column 'id'")
                     .hasStackTraceContaining("ne_cities.parquet")
                     .hasStackTraceContaining("ne_rivers.parquet")
                     .hasStackTraceContaining("layer-grouping");
@@ -167,6 +167,16 @@ class MultiLayerDataStoreIT {
             stmt.execute("INSTALL spatial");
             stmt.execute("LOAD spatial");
             stmt.execute("COPY (SELECT id, 2.5 * id AS length_km, ST_Point(id, -id) AS geometry FROM range(" + rowCount
+                    + ") t(id)) TO '" + NestedFixtures.sqlPath(target) + "' (FORMAT PARQUET)");
+        }
+    }
+
+    private static void writeRiversWithTextIds(Path target, int rowCount) throws SQLException {
+        try (Connection conn = DriverManager.getConnection("jdbc:duckdb:");
+                Statement stmt = conn.createStatement()) {
+            stmt.execute("INSTALL spatial");
+            stmt.execute("LOAD spatial");
+            stmt.execute("COPY (SELECT 'river-' || id AS id, ST_Point(id, -id) AS geometry FROM range(" + rowCount
                     + ") t(id)) TO '" + NestedFixtures.sqlPath(target) + "' (FORMAT PARQUET)");
         }
     }

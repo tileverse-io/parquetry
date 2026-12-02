@@ -41,9 +41,10 @@ import io.tileverse.parquetry.schema.geo.geoparquet.GeoParquetMetadata;
 
 /**
  * Resolves a CLI path or URI into an open {@link ParquetDataset}, auto-detecting the input kind: a single Parquet file
- * or a directory/glob of same-schema files become one merged {@link FilesetCatalog} dataset; a directory or remote
- * prefix whose {@code metadata/} holds an Iceberg table metadata file becomes an {@link IcebergTableCatalog} dataset.
- * The returned {@link OpenDataset} owns the catalog and releases it on {@link OpenDataset#close()}.
+ * or a directory/glob of files become one merged {@link FilesetCatalog} dataset, with the union of their columns; a
+ * directory or remote prefix whose {@code metadata/} holds an Iceberg table metadata file becomes an
+ * {@link IcebergTableCatalog} dataset. The returned {@link OpenDataset} owns the catalog and releases it on
+ * {@link OpenDataset#close()}.
  *
  * <p>Detection probes the filesystem for local paths and uses the trailing-slash convention for remote prefixes. A
  * remote prefix is probed for an Iceberg metadata marker over its {@link Storage} and opened as an Iceberg table when
