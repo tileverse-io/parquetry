@@ -52,8 +52,9 @@ public final class IcebergDataStoreFactory implements DataStoreFactorySpi {
     public static final Param FID = new Param(
             "fid",
             String.class,
-            "Column to use as the feature id (defaults to a column named 'id' when present; otherwise feature ids"
-                    + " are synthetic and Id filters are rejected)",
+            "The column holding the feature ids. All the layers of the store need it, with a value in all their files:"
+                    + " a layer without it fails to open. Leave it empty when the layers use different columns: each layer"
+                    + " then takes its column named 'id', or synthetic feature ids, with which Id filters are rejected.",
             false);
 
     @Override

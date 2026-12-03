@@ -50,14 +50,18 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
     public static final Param FID = new Param(
             "fid",
             String.class,
-            "Column to use as the feature id (defaults to a column named 'id' when present; otherwise feature ids are synthetic and Id filters are rejected)",
+            "The column holding the feature ids. All the layers of the store need it, with a value in all their files:"
+                    + " a layer without it fails to open. Leave it empty when the layers use different columns: each layer"
+                    + " then takes its column named 'id', or synthetic feature ids, with which Id filters are rejected.",
             false);
     public static final Param LAYER_GROUPING = new Param(
             "layer-grouping",
             String.class,
-            "Layer grouping for a directory URI: 'merged' reads all files as one layer, with the columns of all files;"
-                    + " 'file' publishes each top-level .parquet file as its own layer;"
-                    + " 'partition' publishes one layer per Hive partition (see 'partition-depth'). Absent means 'merged'.",
+            "How the files of a folder or a glob become layers. 'merged': one layer with all the files, at any depth;"
+                    + " the Hive partition keys are attributes. 'file': one layer per .parquet file at the top of the"
+                    + " folder; subfolders are not read. 'partition': one layer per Hive partition (key=value folders),"
+                    + " split at 'partition-depth'; a file outside such folders is a layer of its own."
+                    + " Absent means 'merged'. A single file is always one layer.",
             false,
             null,
             // GeoServer's store edit page (ParamInfo) sorts the options list in place; it must be sortable
@@ -65,9 +69,10 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
     public static final Param PARTITION_DEPTH = new Param(
             "partition-depth",
             Integer.class,
-            "Hive partition levels used to group files into layers when layer-grouping is 'partition'."
-                    + " Absent groups by all levels; 0 puts the partitioned files below the same folder in one layer,"
-                    + " named after that folder",
+            "With layer-grouping 'partition': the number of partition levels, from the top, giving a layer each."
+                    + " Absent splits on all levels: one layer per deepest partition. On theme=*/type=*/ folders, 1"
+                    + " gives one layer per theme, with a 'type' attribute. 0 gives one layer per folder above the"
+                    + " partitions.",
             false);
 
     private static final String PARQUET_EXTENSION = ".parquet";
