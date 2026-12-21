@@ -92,7 +92,6 @@ final class FilterToPredicate {
     }
 
     private final Map<String, AttributeMapping> attributesByName;
-    private final Optional<AttributeMapping> defaultGeometry;
     private final ParquetSchema schema;
     private final Optional<AttributeMapping> fidAttribute;
     private final CoordinateReferenceSystem nativeCrs;
@@ -104,9 +103,6 @@ final class FilterToPredicate {
             byName.put(attr.name(), attr);
         }
         this.attributesByName = Map.copyOf(byName);
-        this.defaultGeometry = Optional.ofNullable(mapping.featureType().getGeometryDescriptor())
-                .map(descriptor -> byName.get(descriptor.getLocalName()))
-                .filter(AttributeMapping::geometry);
         this.schema = mapping.schema();
         this.fidAttribute = mapping.fidAttribute();
         this.nativeCrs = nativeCrs;
@@ -364,11 +360,11 @@ final class FilterToPredicate {
                 Predicate.geometryFilter(JtsGeometryFilter.dwithin(geom.get(), query.get(), f.getDistance())));
     }
 
-    /** The column path when {@code e} names the default geometry attribute, else empty. */
+    /**
+     * The column path when {@code e} names a geometry attribute, else empty. {@link QueryTranslator} replaces the empty
+     * name of the default geometry with the attribute name before the filter gets here.
+     */
     private Optional<ColumnPath> geometryColumn(Expression e) {
-        if (e instanceof PropertyName name && name.getPropertyName().isEmpty()) {
-            return defaultGeometry.map(AttributeMapping::path);
-        }
         return property(e).filter(AttributeMapping::geometry).map(AttributeMapping::path);
     }
 
