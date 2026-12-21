@@ -818,6 +818,39 @@ class FilterToPredicateTest {
     }
 
     @Test
+    void bboxWithImplicitPropertyUsesDefaultGeometry() {
+        Filter explicit = FF.bbox(FF.property("geom"), 0, 0, 10, 10, null);
+        Filter implicit = FF.bbox(FF.property(""), 0, 0, 10, 10, null);
+
+        FilterToPredicate.Result explicitResult = translator().translate(explicit);
+        FilterToPredicate.Result implicitResult = translator().translate(implicit);
+
+        assertThat(implicitResult).isEqualTo(explicitResult);
+    }
+
+    @Test
+    void implicitPropertyUsesDeclaredDefaultWithMultipleGeometries() {
+        SimpleFeatureTypeBuilder b = new SimpleFeatureTypeBuilder();
+        b.setName("t");
+        b.add("secondary", Point.class);
+        b.add("primary", Point.class);
+        b.setDefaultGeometry("primary");
+        Mapping m = new Mapping(
+                b.buildFeatureType(),
+                List.of(
+                        new AttributeMapping("secondary", ColumnPath.of("secondary_geometry"), true, Point.class),
+                        new AttributeMapping("primary", ColumnPath.of("primary_geometry"), true, Point.class)));
+
+        Filter f = FF.bbox(FF.property(""), 0, 0, 10, 10, null);
+        FilterToPredicate.Result r = new FilterToPredicate(m, null).translate(f);
+
+        assertThat(r.predicate())
+                .isEqualTo(new Predicate.Spatial.BboxIntersects(
+                        ColumnPath.of("primary_geometry"), io.tileverse.parquetry.filter.Bbox.of2d(0, 0, 10, 10)));
+        assertThat(r.residual()).isEqualTo(Filter.INCLUDE);
+    }
+
+    @Test
     void intersectsTranslatesToGeometryFilter() {
         Polygon q = box(0, 0, 10, 10);
         Filter f = FF.intersects(FF.property("geom"), FF.literal(q));
