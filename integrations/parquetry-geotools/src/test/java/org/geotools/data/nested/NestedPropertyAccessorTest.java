@@ -36,6 +36,8 @@ import org.geotools.feature.simple.SimpleFeatureTypeBuilder;
 import org.geotools.filter.expression.PropertyAccessor;
 import org.geotools.filter.expression.PropertyAccessors;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * Verifies the registered {@link NestedPropertyAccessor} navigates a slash path into nested value objects with the same
@@ -103,6 +105,18 @@ class NestedPropertyAccessorTest {
         SimpleFeature feature = featureOne();
         Object result = accessor().get(feature, "brand/name", Object.class);
         assertThat(result).isEqualTo("Acme");
+    }
+
+    // The filter translation treats a name with an empty segment as the path of no column.
+    @ParameterizedTest
+    @MethodSource("pathsWithABlankSegment")
+    void blankSegmentPathReadsNull(String path) {
+        Object result = accessor().get(featureOne(), path, Object.class);
+        assertThat(result).isNull();
+    }
+
+    private static List<String> pathsWithABlankSegment() {
+        return List.of("brand/name/", "brand/", "brand//name", "addresses/locality/", "addresses//locality");
     }
 
     @Test

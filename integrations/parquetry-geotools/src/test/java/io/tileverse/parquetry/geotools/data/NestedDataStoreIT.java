@@ -35,6 +35,9 @@ import org.geotools.api.data.FeatureReader;
 import org.geotools.api.data.Query;
 import org.geotools.api.feature.simple.SimpleFeature;
 import org.geotools.api.feature.simple.SimpleFeatureType;
+import org.geotools.api.filter.Filter;
+import org.geotools.api.filter.FilterFactory;
+import org.geotools.factory.CommonFactoryFinder;
 import org.geotools.filter.text.ecql.ECQL;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -55,6 +58,8 @@ import io.tileverse.parquetry.record.ParquetRecord;
  * answer over the same file is the oracle the pushed result set is checked against.
  */
 class NestedDataStoreIT {
+
+    private static final FilterFactory FF = CommonFactoryFinder.getFilterFactory();
 
     private static final String NESTED_FILTER = "addresses.locality = 'NYC'";
 
@@ -106,6 +111,20 @@ class NestedDataStoreIT {
         SimpleFeatureType projected = featureOne.getFeatureType();
         assertThat(projected.getDescriptor("tags")).isNull();
         assertThat(projected.getDescriptor("brand")).isNull();
+    }
+
+    // A trailing slash leaves an empty segment: the path of no column, with or without brand in the query.
+    @Test
+    void blankSegmentPathMatchesNothing(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("nested.parquet");
+        NestedFixtures.writeSample(file);
+        Filter filter = FF.equals(FF.property("brand/name/"), FF.literal("Acme"));
+
+        Set<Integer> allProperties = readMatchedIds(file, new Query("nested", filter));
+        Set<Integer> onlyId = readMatchedIds(file, new Query("nested", filter, new String[] {"id"}));
+
+        assertThat(allProperties).isEmpty();
+        assertThat(onlyId).isEmpty();
     }
 
     private Set<Integer> readMatchedIds(Path file, Query query) throws Exception {
