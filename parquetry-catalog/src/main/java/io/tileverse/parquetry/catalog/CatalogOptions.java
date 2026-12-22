@@ -18,11 +18,19 @@ package io.tileverse.parquetry.catalog;
 import java.util.Objects;
 import java.util.Optional;
 
-/** Catalog construction options. The only knob is an optional dataset-name override. */
-public record CatalogOptions(Optional<String> datasetName) {
+import io.tileverse.parquetry.schema.geo.geoparquet.SpatialCoveringOverrides;
+
+/** Catalog construction options: an optional dataset-name override and trusted external spatial coverings. */
+public record CatalogOptions(Optional<String> datasetName, SpatialCoveringOverrides spatialCoverings) {
+
+    /** Source-compatible constructor for callers compiled against the original dataset-name-only options. */
+    public CatalogOptions(Optional<String> datasetName) {
+        this(datasetName, SpatialCoveringOverrides.NONE);
+    }
 
     public CatalogOptions {
         Objects.requireNonNull(datasetName, "datasetName");
+        Objects.requireNonNull(spatialCoverings, "spatialCoverings");
     }
 
     public static CatalogOptions defaults() {
@@ -35,14 +43,20 @@ public record CatalogOptions(Optional<String> datasetName) {
 
     public static final class Builder {
         private Optional<String> datasetName = Optional.empty();
+        private SpatialCoveringOverrides spatialCoverings = SpatialCoveringOverrides.NONE;
 
         public Builder datasetName(String name) {
             this.datasetName = Optional.ofNullable(name);
             return this;
         }
 
+        public Builder spatialCoverings(SpatialCoveringOverrides value) {
+            this.spatialCoverings = Objects.requireNonNull(value, "spatialCoverings");
+            return this;
+        }
+
         public CatalogOptions build() {
-            return new CatalogOptions(datasetName);
+            return new CatalogOptions(datasetName, spatialCoverings);
         }
     }
 }

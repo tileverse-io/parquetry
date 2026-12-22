@@ -26,6 +26,7 @@ import io.tileverse.parquetry.schema.ParquetSchema;
 import io.tileverse.parquetry.schema.geo.geoparquet.BboxCovering;
 import io.tileverse.parquetry.schema.geo.geoparquet.BboxCoverings;
 import io.tileverse.parquetry.schema.geo.geoparquet.GeoParquetMetadata;
+import io.tileverse.parquetry.schema.geo.geoparquet.SpatialCoveringOverrides;
 
 /**
  * Adds numeric comparisons on the bbox covering of a geometry column ({@link BboxCoverings}) to a spatial predicate,
@@ -63,25 +64,45 @@ public final class SpatialCoveringRewrite {
      * preserved. When {@code geo} is empty the predicate is returned unchanged.
      */
     public static Predicate expand(Predicate predicate, ParquetSchema schema, Optional<GeoParquetMetadata> geo) {
-        if (geo.isEmpty()) {
-            return predicate;
-        }
-        return rewrite(predicate, schema, geo.orElseThrow());
+        return expand(predicate, schema, geo, SpatialCoveringOverrides.NONE);
     }
 
-    private static Predicate rewrite(Predicate predicate, ParquetSchema schema, GeoParquetMetadata geo) {
+    public static Predicate expand(
+            Predicate predicate,
+            ParquetSchema schema,
+            Optional<GeoParquetMetadata> geo,
+            SpatialCoveringOverrides overrides) {
+        if (geo.isEmpty() && overrides.byGeometry().isEmpty()) {
+            return predicate;
+        }
+        return rewrite(predicate, schema, geo, overrides);
+    }
+
+    private static Predicate rewrite(
+            Predicate predicate,
+            ParquetSchema schema,
+            Optional<GeoParquetMetadata> geo,
+            SpatialCoveringOverrides overrides) {
         return switch (predicate) {
-            case Predicate.And(List<Predicate> children) -> new Predicate.And(rewriteAll(children, schema, geo));
-            case Predicate.Or(List<Predicate> children) -> new Predicate.Or(rewriteAll(children, schema, geo));
-            case Predicate.Not(Predicate child) -> new Predicate.Not(rewrite(child, schema, geo));
-            case Predicate.Spatial spatial -> rewriteSpatial(spatial, schema, geo);
-            case Predicate.GeometryFilterPredicate gfp -> rewriteGeometryFilter(gfp, schema, geo);
+            case Predicate.And(List<Predicate> children) ->
+                new Predicate.And(rewriteAll(children, schema, geo, overrides));
+            case Predicate.Or(List<Predicate> children) ->
+                new Predicate.Or(rewriteAll(children, schema, geo, overrides));
+            case Predicate.Not(Predicate child) -> new Predicate.Not(rewrite(child, schema, geo, overrides));
+            case Predicate.Spatial spatial -> rewriteSpatial(spatial, schema, geo, overrides);
+            case Predicate.GeometryFilterPredicate gfp -> rewriteGeometryFilter(gfp, schema, geo, overrides);
             default -> predicate;
         };
     }
 
-    private static List<Predicate> rewriteAll(List<Predicate> children, ParquetSchema schema, GeoParquetMetadata geo) {
-        return children.stream().map(child -> rewrite(child, schema, geo)).toList();
+    private static List<Predicate> rewriteAll(
+            List<Predicate> children,
+            ParquetSchema schema,
+            Optional<GeoParquetMetadata> geo,
+            SpatialCoveringOverrides overrides) {
+        return children.stream()
+                .map(child -> rewrite(child, schema, geo, overrides))
+                .toList();
     }
 
     /**
@@ -90,12 +111,17 @@ public final class SpatialCoveringRewrite {
      * geometry: the result is {@code And(coveringComparisons, spatial)}. With no resolvable covering the leaf is
      * returned unchanged.
      */
-    private static Predicate rewriteSpatial(Predicate.Spatial spatial, ParquetSchema schema, GeoParquetMetadata geo) {
-        Optional<BboxCovering> covering = BboxCoverings.coveringOf(spatial.col(), schema, geo);
+    private static Predicate rewriteSpatial(
+            Predicate.Spatial spatial,
+            ParquetSchema schema,
+            Optional<GeoParquetMetadata> geo,
+            SpatialCoveringOverrides overrides) {
+        Optional<ResolvedCovering> covering = resolve(spatial.col(), schema, geo, overrides);
         if (covering.isEmpty()) {
             return spatial;
         }
-        Predicate loweredCovering = lower(spatial, covering.orElseThrow());
+        ResolvedCovering resolved = covering.orElseThrow();
+        Predicate loweredCovering = lower(spatial, resolved.covering(), resolved.external());
         return new Predicate.And(List.of(loweredCovering, spatial));
     }
 
@@ -107,33 +133,76 @@ public final class SpatialCoveringRewrite {
      * no covering is resolvable, the predicate is returned unchanged.
      */
     private static Predicate rewriteGeometryFilter(
-            Predicate.GeometryFilterPredicate gfp, ParquetSchema schema, GeoParquetMetadata geo) {
+            Predicate.GeometryFilterPredicate gfp,
+            ParquetSchema schema,
+            Optional<GeoParquetMetadata> geo,
+            SpatialCoveringOverrides overrides) {
         Optional<Predicate.Spatial> lowering = gfp.filter().pruningPredicate();
         if (lowering.isEmpty()) {
             return gfp;
         }
         Predicate.Spatial spatial = lowering.orElseThrow();
-        Optional<BboxCovering> covering = BboxCoverings.coveringOf(spatial.col(), schema, geo);
+        Optional<ResolvedCovering> covering = resolve(spatial.col(), schema, geo, overrides);
         if (covering.isEmpty()) {
             return gfp;
         }
-        Predicate loweredCovering = lower(spatial, covering.orElseThrow());
+        ResolvedCovering resolved = covering.orElseThrow();
+        Predicate loweredCovering = lower(spatial, resolved.covering(), resolved.external());
         return new Predicate.And(List.of(loweredCovering, gfp));
     }
+
+    private static Optional<ResolvedCovering> resolve(
+            io.tileverse.parquetry.schema.ColumnPath geometry,
+            ParquetSchema schema,
+            Optional<GeoParquetMetadata> geo,
+            SpatialCoveringOverrides overrides) {
+        Optional<BboxCovering> explicit = overrides.coveringOf(geometry);
+        if (explicit.isPresent()) {
+            return explicit.map(covering -> new ResolvedCovering(covering, true));
+        }
+        return geo.flatMap(metadata -> BboxCoverings.coveringOf(geometry, schema, metadata))
+                .map(covering -> new ResolvedCovering(covering, false));
+    }
+
+    private record ResolvedCovering(BboxCovering covering, boolean external) {}
 
     /**
      * The strongest comparison on the covering columns that every row satisfying {@code spatial} also satisfies. A row
      * whose geometry is enclosed by the query box, or whose bounding box equals it, may still have a covering that
      * reaches outside; those two relations lower to the weaker one they imply, which the wider box cannot falsify.
      */
-    private static Predicate lower(Predicate.Spatial spatial, BboxCovering c) {
+    private static Predicate lower(Predicate.Spatial spatial, BboxCovering c, boolean external) {
         Bbox q = spatial.bbox();
-        return switch (spatial) {
-            case Predicate.Spatial.BboxIntersects _ -> coveringOverlaps(c, q);
-            case Predicate.Spatial.BboxCoveredBy _ -> coveringOverlaps(c, q);
-            case Predicate.Spatial.BboxContains _ -> coveringEncloses(c, q);
-            case Predicate.Spatial.BboxEquals _ -> coveringEncloses(c, q);
-        };
+        Predicate necessary =
+                switch (spatial) {
+                    case Predicate.Spatial.BboxIntersects _ -> coveringOverlaps(c, q);
+                    case Predicate.Spatial.BboxCoveredBy _ -> coveringOverlaps(c, q);
+                    case Predicate.Spatial.BboxContains _ -> coveringEncloses(c, q);
+                    case Predicate.Spatial.BboxEquals _ -> coveringEncloses(c, q);
+                };
+        if (!external) {
+            return necessary;
+        }
+        // An explicitly configured covering is an opt-in assertion about a dataset outside native GeoParquet
+        // metadata. Keep rows with unusable configured ordinates as candidates for the authoritative WKB predicate.
+        return new Predicate.Or(List.of(necessary, unusableEnvelope(c)));
+    }
+
+    private static Predicate unusableEnvelope(BboxCovering c) {
+        return new Predicate.Or(List.of(
+                unusableOrdinate(c.xmin()),
+                unusableOrdinate(c.xmax()),
+                unusableOrdinate(c.ymin()),
+                unusableOrdinate(c.ymax())));
+    }
+
+    private static Predicate unusableOrdinate(io.tileverse.parquetry.schema.ColumnPath path) {
+        double max = Double.MAX_VALUE;
+        return new Predicate.Or(List.of(
+                new Predicate.IsNull(path),
+                Pred.col(path).eq(Double.NaN),
+                Pred.col(path).lt(-max),
+                Pred.col(path).gt(max)));
     }
 
     /** The covering box shares at least one point with the query box, edges inclusive. */

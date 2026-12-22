@@ -375,8 +375,8 @@ public sealed interface ParquetSource extends io.tileverse.parquetry.dataset.Par
      * {@link io.tileverse.parquetry.internal.read.DecryptionKeyRetriever} from {@code options}.
      */
     static ParquetSource open(ByteRangeSource source, OpenOptions options) {
-        ParquetFileReader fileReader =
-                ParquetFileReader.open(source, options.runtime(), options.decryptionKeyRetriever());
+        ParquetFileReader fileReader = ParquetFileReader.open(
+                source, options.runtime(), options.decryptionKeyRetriever(), options.spatialCoverings());
         return new DefaultParquetSource(fileReader);
     }
 

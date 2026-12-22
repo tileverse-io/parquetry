@@ -95,16 +95,16 @@ final class ConcurrentFooterGather {
      * the caller's index-order walk (and its own per-file checks) in charge of which failure a broken dataset reports.
      * On success the caller owns the sources, including those of footer-failed entries.
      */
-    static List<GatheredFile> gather(List<FileEntry> files) {
+    static List<GatheredFile> gather(List<FileEntry> files, OpenOptions options) {
         if (files.size() == 1) {
-            return List.of(gatherSingle(files.get(0)));
+            return List.of(gatherSingle(files.get(0), options));
         }
         Semaphore openSlots = new Semaphore(OpenOptions.DEFAULTS.runtime().maxConcurrentFiles());
         Queue<ByteRangeSource> opened = new ConcurrentLinkedQueue<>();
         try (StructuredTaskScope<Outcome, Void> scope = StructuredTaskScope.open()) {
             List<Subtask<Outcome>> outcomes = new ArrayList<>(files.size());
             for (FileEntry file : files) {
-                outcomes.add(scope.fork(() -> gatherOne(file, openSlots, opened)));
+                outcomes.add(scope.fork(() -> gatherOne(file, openSlots, opened, options)));
             }
             scope.join();
             return gatheredOrThrow(outcomes, opened);
@@ -126,10 +126,10 @@ final class ConcurrentFooterGather {
      */
     // S1181: an Error must close the byte source before it propagates unchanged; nothing here is swallowed.
     @SuppressWarnings("java:S1181")
-    private static GatheredFile gatherSingle(FileEntry file) {
+    private static GatheredFile gatherSingle(FileEntry file, OpenOptions options) {
         ByteRangeSource source = file.open();
         try {
-            return GatheredFile.extracted(source, ParquetSource.open(source), true);
+            return GatheredFile.extracted(source, ParquetSource.open(source, options), true);
         } catch (RuntimeException footerFailure) {
             return GatheredFile.failed(source, footerFailure);
         } catch (Error failure) {
@@ -143,7 +143,8 @@ final class ConcurrentFooterGather {
      * The opened byte source is registered in {@code opened} before the footer decode: the registry is what the
      * exceptional exits close, covering this source even when its own decode is the failure.
      */
-    private static Outcome gatherOne(FileEntry file, Semaphore openSlots, Queue<ByteRangeSource> opened)
+    private static Outcome gatherOne(
+            FileEntry file, Semaphore openSlots, Queue<ByteRangeSource> opened, OpenOptions options)
             throws InterruptedException {
         openSlots.acquire();
         try {
@@ -155,7 +156,7 @@ final class ConcurrentFooterGather {
             }
             opened.add(source);
             try {
-                return new Outcome(GatheredFile.extracted(source, ParquetSource.open(source), false), null);
+                return new Outcome(GatheredFile.extracted(source, ParquetSource.open(source, options), false), null);
             } catch (RuntimeException failure) {
                 return new Outcome(GatheredFile.failed(source, failure), null);
             }
