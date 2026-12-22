@@ -66,6 +66,12 @@ public final class PredicateColumns {
             case Predicate.RowIndexExcluded _ -> predicate;
             case Predicate.Quantified(MatchAction match, Predicate leaf) ->
                 new Predicate.Quantified(match, remap(leaf, mapping));
+            case Predicate.MapValue mapValue ->
+                new Predicate.MapValue(
+                        target(mapValue.mapColumn(), mapping),
+                        target(mapValue.keyColumn(), mapping),
+                        mapValue.key(),
+                        remap(mapValue.valuePredicate(), mapping));
         };
     }
 

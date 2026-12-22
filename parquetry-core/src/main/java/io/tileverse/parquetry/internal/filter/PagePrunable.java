@@ -54,7 +54,8 @@ public final class PagePrunable {
                     Predicate.Spatial _,
                     Predicate.GeometryFilterPredicate _,
                     Predicate.RowIndexExcluded _,
-                    Predicate.Quantified _ -> Optional.empty();
+                    Predicate.Quantified _,
+                    Predicate.MapValue _ -> Optional.empty();
         };
     }
 
@@ -106,7 +107,8 @@ public final class PagePrunable {
                     Predicate.Spatial _,
                     Predicate.GeometryFilterPredicate _,
                     Predicate.RowIndexExcluded _,
-                    Predicate.Quantified _ -> {
+                    Predicate.Quantified _,
+                    Predicate.MapValue _ -> {
                 // no column: a constant, or a leaf out of reach
             }
         }

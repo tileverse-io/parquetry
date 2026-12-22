@@ -59,7 +59,8 @@ final class LeafVerdicts {
                     Predicate.Spatial _,
                     Predicate.GeometryFilterPredicate _,
                     Predicate.RowIndexExcluded _,
-                    Predicate.Quantified _ -> throw new IllegalArgumentException("not a leaf of one column: " + leaf);
+                    Predicate.Quantified _,
+                    Predicate.MapValue _ -> throw new IllegalArgumentException("not a leaf of one column: " + leaf);
         };
     }
 

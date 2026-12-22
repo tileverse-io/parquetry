@@ -105,6 +105,10 @@ public sealed interface Predicate {
             case Spatial s -> columns.add(s.col());
             case GeometryFilterPredicate gfp -> columns.add(gfp.filter().column());
             case Quantified q -> collectColumns(q.leaf(), columns);
+            case MapValue mapValue -> {
+                columns.add(mapValue.keyColumn());
+                collectColumns(mapValue.valuePredicate(), columns);
+            }
             case RowIndexExcluded rowIndexExcluded -> columns.add(rowIndexExcluded.column());
         }
     }
@@ -128,6 +132,7 @@ public sealed interface Predicate {
             case Or or -> or.children().forEach(child -> collectRowPositionColumns(child, columns));
             case Not not -> collectRowPositionColumns(not.child(), columns);
             case Quantified q -> collectRowPositionColumns(q.leaf(), columns);
+            case MapValue mapValue -> collectRowPositionColumns(mapValue.valuePredicate(), columns);
             case RowIndexExcluded rowIndexExcluded -> {
                 if (!columns.contains(rowIndexExcluded.column())) {
                     columns.add(rowIndexExcluded.column());
@@ -180,6 +185,25 @@ public sealed interface Predicate {
      * comparison and are never wrapped.
      */
     record Quantified(MatchAction match, Predicate leaf) implements Predicate {}
+
+    /**
+     * A comparison against the value associated with one literal key in a Parquet MAP. The key and value leaves are
+     * evaluated entry-by-entry, preserving their shared repetition-level alignment; an absent key does not match.
+     * {@code valuePredicate} is a scalar predicate over the map's physical value leaf.
+     */
+    record MapValue(ColumnPath mapColumn, ColumnPath keyColumn, Value key, Predicate valuePredicate)
+            implements Predicate {
+        public MapValue {
+            java.util.Objects.requireNonNull(mapColumn, "mapColumn");
+            java.util.Objects.requireNonNull(keyColumn, "keyColumn");
+            java.util.Objects.requireNonNull(key, "key");
+            java.util.Objects.requireNonNull(valuePredicate, "valuePredicate");
+            Set<ColumnPath> valueColumns = Predicate.columns(valuePredicate);
+            if (valueColumns.size() != 1) {
+                throw new IllegalArgumentException("a map-value predicate must address exactly one value column");
+            }
+        }
+    }
 
     record And(List<Predicate> children) implements Predicate {
         public And {

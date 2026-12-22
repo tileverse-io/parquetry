@@ -102,7 +102,23 @@ public final class RecordLevelEvaluator {
             case Predicate.RowIndexExcluded(ColumnPath col, RowPositionSet deleted) ->
                 rowPositionSurvives(col, deleted, row);
             case Predicate.Quantified(MatchAction match, Predicate leaf) -> testQuantified(match, leaf, row);
+            case Predicate.MapValue mapValue -> testMapValue(mapValue, row);
         };
+    }
+
+    private static boolean testMapValue(Predicate.MapValue predicate, RecordAccessor row) {
+        Object raw = row.value(predicate.mapColumn());
+        if (!(raw instanceof java.util.Map<?, ?> map)) {
+            return false;
+        }
+        ColumnPath valueColumn =
+                Predicate.columns(predicate.valuePredicate()).iterator().next();
+        for (java.util.Map.Entry<?, ?> entry : map.entrySet()) {
+            if (ValueComparison.holds(ComparisonOperator.EQ, entry.getKey(), predicate.key())) {
+                return test(predicate.valuePredicate(), singletonAccessor(valueColumn, entry.getValue()));
+            }
+        }
+        return false;
     }
 
     /**

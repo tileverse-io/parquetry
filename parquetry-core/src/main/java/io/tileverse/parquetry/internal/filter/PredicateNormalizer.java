@@ -106,6 +106,14 @@ public final class PredicateNormalizer {
                 /* row-position leaf over a synthesized column; no physical column to validate against the schema */
             }
             case Predicate.Quantified(MatchAction _, Predicate leaf) -> validate(leaf, schema, LeafPosition.QUANTIFIED);
+            case Predicate.MapValue mapValue -> {
+                if (!(schema.find(mapValue.mapColumn()).orElse(null) instanceof SchemaNode.Group)) {
+                    throw new ParquetSchemaException("a map-value predicate requires a MAP group; got "
+                            + mapValue.mapColumn().dot());
+                }
+                validate(new Predicate.Eq(mapValue.keyColumn(), mapValue.key()), schema, LeafPosition.QUANTIFIED);
+                validate(mapValue.valuePredicate(), schema, LeafPosition.QUANTIFIED);
+            }
         }
     }
 
@@ -160,6 +168,7 @@ public final class PredicateNormalizer {
             case Predicate.GeometryFilterPredicate _ -> new Predicate.Not(p);
             case Predicate.RowIndexExcluded _ -> new Predicate.Not(p);
             case Predicate.Quantified(MatchAction match, Predicate leaf) -> negateQuantified(match, leaf, p);
+            case Predicate.MapValue _ -> new Predicate.Not(p);
         };
     }
 

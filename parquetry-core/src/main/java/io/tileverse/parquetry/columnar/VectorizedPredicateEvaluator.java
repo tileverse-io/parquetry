@@ -89,6 +89,7 @@ public final class VectorizedPredicateEvaluator {
             case Predicate.RowIndexExcluded(ColumnPath col, RowPositionSet deleted) ->
                 rowPositionMask(batch, col, deleted, rowCount);
             case Predicate.Quantified q -> quantifiedMask(q, batch, rowCount);
+            case Predicate.MapValue mapValue -> recordMask(mapValue, batch, rowCount, null);
         };
     }
 
@@ -287,6 +288,7 @@ public final class VectorizedPredicateEvaluator {
             case Predicate.Spatial _ -> true;
             case Predicate.GeometryFilterPredicate _ -> true;
             case Predicate.Quantified _ -> true;
+            case Predicate.MapValue _ -> true;
             case Predicate.Not(Predicate.Spatial _) -> true;
             case Predicate.Not(Predicate.GeometryFilterPredicate _) -> true;
             default -> false;
@@ -305,8 +307,21 @@ public final class VectorizedPredicateEvaluator {
             case Predicate.Not(Predicate.GeometryFilterPredicate(GeometryFilter<?> filter)) ->
                 geometryMask(batch, filter, rowCount, true, restriction);
             case Predicate.Quantified q -> quantifiedMask(q, batch, rowCount, restriction);
+            case Predicate.MapValue mapValue -> recordMask(mapValue, batch, rowCount, restriction);
             default -> eval(child, batch);
         };
+    }
+
+    private static BitSet recordMask(Predicate predicate, ParquetRecordBatch batch, int rowCount, BitSet restriction) {
+        BitSet matches = new BitSet(rowCount);
+        int row = restriction == null ? 0 : restriction.nextSetBit(0);
+        while (row >= 0 && row < rowCount) {
+            if (RecordLevelEvaluator.test(predicate, RecordAccessors.of(batch.materialize(row)))) {
+                matches.set(row);
+            }
+            row = restriction == null ? row + 1 : restriction.nextSetBit(row + 1);
+        }
+        return matches;
     }
 
     // Valid rows the AND short-circuit has not already excluded. A null restriction means no upstream filter (an
