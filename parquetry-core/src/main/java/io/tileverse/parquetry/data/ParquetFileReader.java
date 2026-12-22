@@ -94,6 +94,7 @@ public final class ParquetFileReader {
     private final FooterMetadata footer;
     private final ReadPlanner readPlanner;
     private final SpatialReadGates spatialReadGates;
+    private final ParquetRuntime runtime;
 
     // Held for an encrypted file; the footer-decryption path that reads it is not wired in yet.
     @SuppressWarnings("java:S1068")
@@ -105,6 +106,7 @@ public final class ParquetFileReader {
             ParquetRuntime runtime,
             Optional<DecryptionKeyRetriever> decryptionKeyRetriever) {
         this.footer = footerMetadata;
+        this.runtime = runtime;
         this.spatialReadGates = new SpatialReadGates(
                 footer.primaryGeometry(), footer.spatialBounds(), footer.fileSchema(), footer.geoMetadata());
         ReadResources readResources = new ReadResources(source, footer.fileSchema(), runtime);
@@ -734,9 +736,15 @@ public final class ParquetFileReader {
                     retainedChunks);
             return BatchPipeline.batches(output, null, outputSchema, leafGate);
         };
-        // Physical stages are sequential inside each row group. A later change may add bounded row-group fan-out while
-        // retaining this ordering and the SpatialReadProbe single-threaded contract.
-        Stream<ParquetRecordBatch> batches = filterOnly.survivors().stream().flatMap(pipeline);
+        // A SpatialReadProbe is explicitly single-use and may be stateful. Run its row groups on the stream's consumer
+        // thread, in file order, so every probe gate and adapter-owned substitute state share that one traversal.
+        // Ordinary reads retain bounded concurrent fan-out across independent row groups.
+        int rowGroupWidth = runtime.prefetchDepth() == 0 && runtime.maxDecodeAhead() == 0
+                ? 1
+                : runtime.maxConcurrentFetchesPerRead();
+        Stream<ParquetRecordBatch> batches = options.spatialReadProbe().isPresent()
+                ? filterOnly.survivors().stream().flatMap(pipeline)
+                : OrderedRowGroupBatches.stream(filterOnly.survivors(), pipeline, rowGroupWidth);
         return batches.onClose(retainedChunks::close);
     }
 
