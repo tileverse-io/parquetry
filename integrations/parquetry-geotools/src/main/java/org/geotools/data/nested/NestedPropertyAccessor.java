@@ -16,6 +16,7 @@
 package org.geotools.data.nested;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -35,6 +36,9 @@ import org.geotools.filter.expression.PropertyAccessor;
  * per-element results are flattened into a single list. Null members are kept in the flattened list, which is what
  * GeoTools' {@code MatchAction} (ANY/ALL/ONE) and the core quantified universe expect: a present struct element whose
  * leaf is null, and a null list element, each contribute a {@code null} entry rather than vanishing.
+ *
+ * <p>A path with an empty segment, such as {@code brand/name/} or {@code brand//name}, reads {@code null}. The filter
+ * translation treats such a name as the path of no column, and the two must agree.
  */
 final class NestedPropertyAccessor implements PropertyAccessor {
 
@@ -55,6 +59,9 @@ final class NestedPropertyAccessor implements PropertyAccessor {
     public <T> T get(Object object, String xpath, Class<T> target) {
         SimpleFeature feature = (SimpleFeature) object;
         String[] segments = split(xpath);
+        if (hasBlankSegment(segments)) {
+            return null;
+        }
         Object head = feature.getAttribute(segments[0]);
         Object result = walk(head, segments, 1);
         return cast(result, target);
@@ -123,6 +130,11 @@ final class NestedPropertyAccessor implements PropertyAccessor {
     }
 
     private static String[] split(String xpath) {
-        return xpath.split(String.valueOf(SEGMENT_SEPARATOR));
+        // A negative limit keeps the trailing empty segments left by a trailing separator.
+        return xpath.split(String.valueOf(SEGMENT_SEPARATOR), -1);
+    }
+
+    private static boolean hasBlankSegment(String[] segments) {
+        return Arrays.stream(segments).anyMatch(String::isBlank);
     }
 }

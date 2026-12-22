@@ -35,6 +35,7 @@ import org.geotools.feature.simple.SimpleFeatureTypeBuilder;
 import org.junit.jupiter.api.Test;
 import org.locationtech.jts.geom.Point;
 
+import io.tileverse.parquetry.filter.Bbox;
 import io.tileverse.parquetry.filter.Pred;
 import io.tileverse.parquetry.filter.Predicate;
 import io.tileverse.parquetry.filter.Projection;
@@ -238,5 +239,67 @@ class QueryTranslatorTest {
         QueryTranslator.TranslatedQuery t = new QueryTranslator(mapping()).translate(q);
         assertThat(t.readProjection()).isEqualTo(Projection.ALL);
         assertThat(t.predicate()).isEqualTo((Predicate) Predicate.ALWAYS_TRUE);
+    }
+
+    // GeoTools filters refer to the default geometry by the empty property name.
+    @Test
+    void emptyNameIsDefaultGeometry() {
+        Query q = new Query("t", FF.bbox("", 0, 0, 10, 10, null));
+        QueryTranslator.TranslatedQuery t = new QueryTranslator(mapping()).translate(q);
+        assertThat(t.predicate())
+                .isEqualTo(new Predicate.Spatial.BboxIntersects(ColumnPath.of("geometry"), Bbox.of2d(0, 0, 10, 10)));
+        assertThat(t.postFilter()).isEqualTo(Filter.INCLUDE);
+    }
+
+    // The default geometry is the declared one, not the first geometry attribute.
+    @Test
+    void emptyNamePicksDeclaredDefault() {
+        SimpleFeatureTypeBuilder b = new SimpleFeatureTypeBuilder();
+        b.setName("t");
+        b.add("secondary", Point.class);
+        b.add("primary", Point.class);
+        b.setDefaultGeometry("primary");
+        List<AttributeMapping> attrs = List.of(
+                new AttributeMapping("secondary", ColumnPath.of("secondary_geometry"), true, Point.class),
+                new AttributeMapping("primary", ColumnPath.of("primary_geometry"), true, Point.class));
+        Mapping multiGeometry = new Mapping(b.buildFeatureType(), attrs);
+        Query q = new Query("t", FF.bbox("", 0, 0, 10, 10, null));
+
+        QueryTranslator.TranslatedQuery t = new QueryTranslator(multiGeometry).translate(q);
+
+        assertThat(t.predicate())
+                .isEqualTo(new Predicate.Spatial.BboxIntersects(
+                        ColumnPath.of("primary_geometry"), Bbox.of2d(0, 0, 10, 10)));
+    }
+
+    // A residual filter is evaluated by GeoTools on the features read: the geometry must be read for it.
+    @Test
+    void residualNamesDefaultGeometry() {
+        Filter unpushable = FF.like(FF.property("name"), "A%");
+        Filter filter = FF.or(FF.bbox("", 0, 0, 10, 10, null), unpushable);
+        Query q = new Query("t", filter, new String[] {"name"});
+
+        QueryTranslator.TranslatedQuery t = new QueryTranslator(mapping()).translate(q);
+
+        assertThat(QueryTranslator.attributeNames(t.postFilter())).containsExactlyInAnyOrder("geom", "name");
+        assertThat(t.readProjection())
+                .isEqualTo(Projection.ofPhysical(Set.of(ColumnPath.of("name"), ColumnPath.of("geometry"))));
+    }
+
+    // Without a default geometry the empty name refers to no attribute, and GeoTools evaluates the filter.
+    @Test
+    void emptyNameWithoutGeometry() {
+        SimpleFeatureTypeBuilder b = new SimpleFeatureTypeBuilder();
+        b.setName("t");
+        b.add("name", String.class);
+        List<AttributeMapping> attrs =
+                List.of(new AttributeMapping("name", ColumnPath.of("name"), false, String.class));
+        Mapping noGeometry = new Mapping(b.buildFeatureType(), attrs);
+        Filter bbox = FF.bbox("", 0, 0, 10, 10, null);
+
+        QueryTranslator.TranslatedQuery t = new QueryTranslator(noGeometry).translate(new Query("t", bbox));
+
+        assertThat(t.predicate()).isEqualTo((Predicate) Predicate.ALWAYS_TRUE);
+        assertThat(t.postFilter()).isEqualTo(bbox);
     }
 }
