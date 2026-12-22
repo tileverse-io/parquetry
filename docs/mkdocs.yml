@@ -92,6 +92,7 @@ nav:
   - Guides:
     - Read records: guides/read-records.md
     - Read columnar batches: guides/read-batches.md
+    - Select a read strategy: guides/read-strategy.md
     - Filter rows: guides/filter.md
     - Filter by location: guides/spatial-filter.md
     - Read GeoParquet: guides/geoparquet.md
@@ -131,6 +132,7 @@ nav:
     - developer-guide/index.md
     - Architecture: developer-guide/architecture.md
     - Build from source: developer-guide/build.md
+    - V6.4 performance validation: developer-guide/v6-4-performance-validation.md
     - Releases: developer-guide/releases.md
     - Contribute: developer-guide/contribute.md
 

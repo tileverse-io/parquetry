@@ -26,6 +26,7 @@ import org.geotools.data.store.ContentFeatureSource;
 import org.geotools.feature.NameImpl;
 
 import io.tileverse.parquetry.catalog.DatasetCatalog;
+import io.tileverse.parquetry.data.ReadStrategy;
 
 /**
  * Read-only GeoTools DataStore over a parquetry {@link DatasetCatalog}; subclasses decide dataset validation.
@@ -45,6 +46,9 @@ public abstract class CatalogDataStore extends ContentDataStore implements AutoC
     /** Name of the column to use as the feature id, or null to auto-detect a column named {@code "id"}. */
     private volatile String fidColumn;
 
+    /** Physical read strategy used by feature, count, and bounds reads. */
+    private volatile ReadStrategy readStrategy = ReadStrategy.SINGLE_PASS;
+
     /** Creates a store backed by the given catalog. The store takes ownership of the catalog. */
     protected CatalogDataStore(DatasetCatalog catalog) {
         this.catalog = Objects.requireNonNull(catalog, "catalog");
@@ -58,6 +62,16 @@ public abstract class CatalogDataStore extends ContentDataStore implements AutoC
     /** The configured feature id column name, or null when none is set. */
     public String fidColumn() {
         return fidColumn;
+    }
+
+    /** Sets the physical read strategy; null is not accepted. */
+    public void setReadStrategy(ReadStrategy readStrategy) {
+        this.readStrategy = Objects.requireNonNull(readStrategy, "readStrategy");
+    }
+
+    /** Returns the configured physical read strategy. */
+    public ReadStrategy readStrategy() {
+        return readStrategy;
     }
 
     @Override

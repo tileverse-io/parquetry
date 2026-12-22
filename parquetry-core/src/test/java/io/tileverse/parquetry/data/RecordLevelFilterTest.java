@@ -31,6 +31,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import io.tileverse.parquetry.filter.Projection;
+import io.tileverse.parquetry.format.ColumnChunk;
+import io.tileverse.parquetry.format.ColumnMetaData;
+import io.tileverse.parquetry.format.FileMetaData;
+import io.tileverse.parquetry.format.ParquetFormat;
+import io.tileverse.parquetry.format.RowGroup;
 import io.tileverse.parquetry.internal.write.WriteFixtures;
 import io.tileverse.parquetry.io.ByteRangeSource;
 import io.tileverse.parquetry.record.ParquetRecord;
@@ -39,6 +44,7 @@ import io.tileverse.parquetry.schema.ParquetSchema;
 import io.tileverse.parquetry.schema.PrimitiveKind;
 import io.tileverse.parquetry.schema.Repetition;
 import io.tileverse.parquetry.schema.SchemaNode;
+import io.tileverse.parquetry.testsupport.RecordingByteRangeSource;
 
 /**
  * Verifies that {@code read(predicate, ...)} returns only rows that satisfy the predicate, not merely the rows in the
@@ -92,6 +98,69 @@ class RecordLevelFilterTest {
             }
         }
     }
+
+    @Test
+    void emptyRecordMaskNeverFetchesOutputOnlyChunk() throws Exception {
+        Path file = writeFixture();
+        ByteSpan pop = chunkSpan(file, POP);
+        ByteSpan id = chunkSpan(file, ID);
+        ReadOptions recordOnly = recordOnlyOptions();
+        try (RecordingByteRangeSource source = new RecordingByteRangeSource(ByteRangeSource.ofFile(file))) {
+            ParquetFileReader dataset = ParquetFileReader.open(source);
+            source.reset();
+            Projection idOnly = Projection.ofPhysical(Set.of(ID));
+            try (Stream<ParquetRecord> rows = dataset.read(col("pop").eq(1_000_000), idOnly, recordOnly)) {
+                assertThat(rows.count()).isZero();
+            }
+            assertThat(source.readAnyByteIn(pop.start(), pop.end())).isTrue();
+            assertThat(source.readAnyByteIn(id.start(), id.end())).isFalse();
+        }
+    }
+
+    @Test
+    void nonemptyRecordMaskFetchesPayloadAndKeepsRowsAligned() throws Exception {
+        Path file = writeFixture();
+        ByteSpan pop = chunkSpan(file, POP);
+        ByteSpan id = chunkSpan(file, ID);
+        try (RecordingByteRangeSource source = new RecordingByteRangeSource(ByteRangeSource.ofFile(file))) {
+            ParquetFileReader dataset = ParquetFileReader.open(source);
+            source.reset();
+            Projection idOnly = Projection.ofPhysical(Set.of(ID));
+            List<Integer> ids;
+            try (Stream<ParquetRecord> rows = dataset.read(col("pop").gt(1_000_000), idOnly, recordOnlyOptions())) {
+                ids = rows.map(row -> row.getInt(ID)).toList();
+            }
+            assertThat(ids).containsExactly(2, 4);
+            assertThat(source.readAnyByteIn(pop.start(), pop.end())).isTrue();
+            assertThat(source.readAnyByteIn(id.start(), id.end())).isTrue();
+        }
+    }
+
+    private static ReadOptions recordOnlyOptions() {
+        return ReadOptions.builder()
+                .useStatsFilter(false)
+                .useColumnIndexFilter(false)
+                .useBloomFilter(false)
+                .readStrategy(ReadStrategy.STAGED)
+                .build();
+    }
+
+    private static ByteSpan chunkSpan(Path file, ColumnPath column) throws Exception {
+        try (ByteRangeSource source = ByteRangeSource.ofFile(file)) {
+            FileMetaData footer = ParquetFormat.readFooter(source);
+            RowGroup group = footer.rowGroups().getFirst();
+            for (ColumnChunk chunk : group.columns()) {
+                ColumnMetaData metadata = chunk.metaData().orElseThrow();
+                if (column.equals(ColumnPath.of(metadata.pathInSchema()))) {
+                    long start = metadata.dictionaryPageOffset().orElse(metadata.dataPageOffset());
+                    return new ByteSpan(start, start + metadata.totalCompressedSize());
+                }
+            }
+        }
+        throw new IllegalArgumentException("No chunk for " + column.dot());
+    }
+
+    private record ByteSpan(long start, long end) {}
 
     private Path writeFixture() throws Exception {
         Path file = tempDir.resolve("record-filter.parquet");

@@ -52,6 +52,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import io.tileverse.parquetry.data.ReadStrategy;
 import io.tileverse.parquetry.geotools.data.CatalogDataStore;
 import io.tileverse.parquetry.geotools.data.NestedFixtures;
 import io.tileverse.parquetry.schema.ParquetSchemaException;
@@ -165,6 +166,48 @@ class GeoParquetDataStoreFactoryTest {
             // GeoServer's store edit page sorts the options in place; an immutable list breaks the page
             assertThatCode(() -> options.sort(null)).doesNotThrowAnyException();
         });
+    }
+
+    @Test
+    void exposesOptionalReadStrategyParameter() {
+        GeoParquetDataStoreFactory factory = new GeoParquetDataStoreFactory();
+        assertThat(factory.getParametersInfo()).anySatisfy(param -> {
+            assertThat(param.key).isEqualTo("read-strategy");
+            assertThat(param.required).isFalse();
+            @SuppressWarnings("unchecked")
+            List<String> options = (List<String>) param.metadata.get(Parameter.OPTIONS);
+            assertThat(options).containsExactlyInAnyOrder("single-pass", "staged");
+            assertThatCode(() -> options.sort(null)).doesNotThrowAnyException();
+        });
+    }
+
+    @Test
+    void readStrategyDefaultsToSinglePassAndCanEnableStaged(@TempDir Path dir) throws Exception {
+        Path file = TestCorpus.extractFile(CORPUS_FILE, dir);
+
+        DataStore defaultStore = openStore(file.toUri().toString(), Map.of());
+        try {
+            assertThat(((CatalogDataStore) defaultStore).readStrategy()).isEqualTo(ReadStrategy.SINGLE_PASS);
+        } finally {
+            defaultStore.dispose();
+        }
+
+        DataStore stagedStore = openStore(file.toUri().toString(), Map.of("read-strategy", "staged"));
+        try {
+            assertThat(((CatalogDataStore) stagedStore).readStrategy()).isEqualTo(ReadStrategy.STAGED);
+        } finally {
+            stagedStore.dispose();
+        }
+    }
+
+    @Test
+    void rejectsUnknownReadStrategy(@TempDir Path dir) {
+        assertThatThrownBy(() -> openStore(dir.toUri().toString(), Map.of("read-strategy", "adaptive")))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("read-strategy")
+                .hasMessageContaining("adaptive")
+                .hasMessageContaining("single-pass")
+                .hasMessageContaining("staged");
     }
 
     @Test

@@ -21,6 +21,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import org.junit.jupiter.api.Test;
 
 import io.tileverse.parquetry.data.ReadOptions;
+import io.tileverse.parquetry.data.ReadStrategy;
 import io.tileverse.parquetry.filter.SpatialReadProbe;
 import io.tileverse.parquetry.filter.SpatialReadProbe.Decision;
 import io.tileverse.parquetry.observe.QueryObserver;
@@ -70,6 +71,7 @@ class ReadOptionsTest {
                 .useBloomFilter(false)
                 .useRecordLevelFilter(false)
                 .usePageNarrowedFetch(false)
+                .readStrategy(ReadStrategy.STAGED)
                 .queryObserver(observer)
                 .batchSize(64)
                 .build();
@@ -105,6 +107,14 @@ class ReadOptionsTest {
         ReadOptions off = ReadOptions.builder().usePageNarrowedFetch(false).build();
         assertThat(off.usePageNarrowedFetch()).isFalse();
         assertThat(off.toBuilder().build().usePageNarrowedFetch()).isFalse();
+    }
+
+    @Test
+    void readStrategyDefaultsToSinglePassAndStagedRoundTrips() {
+        assertThat(ReadOptions.DEFAULTS.readStrategy()).isEqualTo(ReadStrategy.SINGLE_PASS);
+        ReadOptions staged =
+                ReadOptions.builder().readStrategy(ReadStrategy.STAGED).build();
+        assertThat(staged.toBuilder().build().readStrategy()).isEqualTo(ReadStrategy.STAGED);
     }
 
     @Test

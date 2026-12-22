@@ -29,6 +29,7 @@ import io.tileverse.parquetry.internal.read.MaskedScan;
 import io.tileverse.parquetry.internal.read.PageIndexLearner;
 import io.tileverse.parquetry.internal.read.ParallelDecodeCoordinator;
 import io.tileverse.parquetry.internal.read.ParallelDecodeCoordinator.DecodeObservation;
+import io.tileverse.parquetry.internal.read.RetainedRowGroupChunks;
 import io.tileverse.parquetry.internal.read.RowGroupFetcher;
 import io.tileverse.parquetry.internal.read.RowGroupGate;
 import io.tileverse.parquetry.internal.read.RowGroupPlanner;
@@ -83,9 +84,49 @@ final class ReadResources {
             Optional<RowGroupGate> rowGroupGate,
             Optional<RowGroupPlanner> planner,
             PageIndexLearner learner) {
+        return newDecodeCoordinator(
+                survivors,
+                projectedSchema,
+                decodeMasks,
+                options,
+                maskedScan,
+                batchForm,
+                accumulator,
+                observation,
+                rowPositions,
+                rowGroupGate,
+                planner,
+                learner,
+                null,
+                RetainedRowGroupChunks.Mode.NONE);
+    }
+
+    @SuppressWarnings("java:S107")
+    ParallelDecodeCoordinator newDecodeCoordinator(
+            List<RowGroupSurvivor> survivors,
+            ParquetSchema projectedSchema,
+            List<Optional<RowMask>> decodeMasks,
+            ReadOptions options,
+            Optional<MaskedScan> maskedScan,
+            BatchForm batchForm,
+            FetchAccumulator accumulator,
+            DecodeObservation observation,
+            List<RowPositionSynthesis> rowPositions,
+            Optional<RowGroupGate> rowGroupGate,
+            Optional<RowGroupPlanner> planner,
+            PageIndexLearner learner,
+            RetainedRowGroupChunks retainedChunks,
+            RetainedRowGroupChunks.Mode retentionMode) {
         RowGroupPlans plans = newPlans(survivors, projectedSchema, decodeMasks, options, planner);
-        RowGroupPrefetcher prefetcher =
-                newPrefetcher(survivors, plans, projectedSchema, accumulator, observation.wantsTimings(), learner);
+        RowGroupPrefetcher prefetcher = newPrefetcher(
+                survivors,
+                plans,
+                projectedSchema,
+                accumulator,
+                observation.wantsTimings(),
+                learner,
+                retainedChunks,
+                retentionMode);
         List<Boolean> recordEvalRequired = recordEvalFlagsFor(survivors);
         DecodeBufferAllocator decodeBufferAllocator = newDecodeBufferAllocator();
         return new ParallelDecodeCoordinator(
@@ -153,12 +194,22 @@ final class ReadResources {
             ParquetSchema projectedSchema,
             FetchAccumulator accumulator,
             boolean wantsTimings,
-            PageIndexLearner learner) {
+            PageIndexLearner learner,
+            RetainedRowGroupChunks retainedChunks,
+            RetainedRowGroupChunks.Mode retentionMode) {
         FetchSpillStore spillStore = new FetchSpillStore(runtime.spillDir(), runtime.diskBudget());
         FetchBufferAllocator mandatoryAllocator = new FetchBufferAllocator(
                 runtime.segmentPool(), runtime.fetchBudget(), spillStore, runtime.mandatoryBufferWait());
         RowGroupFetcher fetcher = new RowGroupFetcher(
-                source, fileSchema, projectedSchema, runtime.segmentPool(), mandatoryAllocator, accumulator, learner);
+                source,
+                fileSchema,
+                projectedSchema,
+                runtime.segmentPool(),
+                mandatoryAllocator,
+                accumulator,
+                learner,
+                retainedChunks,
+                retentionMode);
         ExecutorService executor = Executors.newThreadPerTaskExecutor(
                 Thread.ofVirtual().name("parquetry-fetch-", 0).factory());
         try {

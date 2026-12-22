@@ -62,11 +62,10 @@ import lombok.NonNull;
  * unchanged, and every lookup still goes through it. A missing section, a non-primitive column, or a read failure all
  * degrade to {@link Optional#empty()}; the read still succeeds with that tier off for the column.
  *
- * <p>This view is confined to the calling thread, together with the {@link IndexSectionLoader} behind it: one loader
- * serves every row-group view of a read and holds the bytes of its last batch in a mutable map. Index sections are
- * loaded during filter evaluation and mask building, both of which run on the consumer thread before decode workers
- * start; neither the view nor the loader holds state touched by decode workers. A future change that loads sections
- * from a worker thread would need to guard the memo below and that map.
+ * <p>The metadata lookups and warm-up operations are guarded by this view's monitor. Concurrent staged scans may
+ * revisit the same row group while planning independent row groups, so lazy initialization must publish one complete
+ * value and must keep this row group's loader batch private. Different row-group views have different monitors and
+ * loaders and remain fully concurrent.
  *
  * <p>{@link #chunk}, {@link #ordinalOf}, {@link #primitiveKind}, {@link #logicalType}, {@link #isFlat},
  * {@link #numRows} and {@link #rowGroupIndex} read only the schema, its leaf index and the footer. They memoize
@@ -165,7 +164,7 @@ public final class RowGroupChunks {
      * The inline statistics of {@code path} decoded to values, once per read no matter how many callers ask. The bounds
      * are those trusted by {@link #stats(ColumnPath)}; a bound that does not decode is left out.
      */
-    public Optional<ColumnSummary> summary(ColumnPath path) {
+    public synchronized Optional<ColumnSummary> summary(ColumnPath path) {
         return summaryMemo.computeIfAbsent(path, leaf -> stats(leaf).map(StatsEvaluator::summarize));
     }
 
@@ -250,7 +249,7 @@ public final class RowGroupChunks {
      * {@link #pageLocations} of any of them decodes bytes already in hand. A path outside {@code paths} still loads on
      * its own.
      */
-    public void warmPageLocations(@NonNull List<ColumnPath> paths) {
+    public synchronized void warmPageLocations(@NonNull List<ColumnPath> paths) {
         List<IndexSectionRange> ranges = new ArrayList<>(paths.size());
         for (ColumnPath path : distinct(paths)) {
             addOffsetIndexRange(path, ranges);
@@ -262,7 +261,7 @@ public final class RowGroupChunks {
      * Reads the column index and the offset index of each path in {@code paths} that has them and is not memoized yet,
      * in one call. A later {@link #pageIndex} or {@link #pageLocations} of any of them decodes bytes already in hand.
      */
-    public void warmPageIndexes(@NonNull List<ColumnPath> paths) {
+    public synchronized void warmPageIndexes(@NonNull List<ColumnPath> paths) {
         List<IndexSectionRange> ranges = new ArrayList<>(paths.size() * 2);
         for (ColumnPath path : distinct(paths)) {
             addColumnIndexRange(path, ranges);
@@ -330,7 +329,7 @@ public final class RowGroupChunks {
      * learned pages reads no offset index, and the column index only when the footer declares one. A later
      * {@link #pageLocations} of the same column does not read again.
      */
-    public Optional<PageIndex> pageIndex(ColumnPath path) {
+    public synchronized Optional<PageIndex> pageIndex(ColumnPath path) {
         return pageIndexMemo.computeIfAbsent(path, this::loadPageIndex);
     }
 
@@ -342,15 +341,24 @@ public final class RowGroupChunks {
      * column, and the statistics of none. The pages may come with statistics or without, and callers must not rely on
      * either.
      */
-    public Optional<PageIndex> pageLocations(ColumnPath path) {
+    public synchronized Optional<PageIndex> pageLocations(ColumnPath path) {
         if (pageIndexMemo.containsKey(path)) {
             return pageIndexMemo.get(path);
         }
         return pageLocationsMemo.computeIfAbsent(path, this::loadPageLocations);
     }
 
+    /** Makes a newly stored learned index visible to later plans sharing this row-group view. */
+    synchronized void refreshLearnedPageIndex(ColumnPath path) {
+        Optional<ChunkMeta> chunk = chunk(path);
+        if (chunk.isPresent() && chunk.orElseThrow().offsetIndexOffset().isEmpty()) {
+            pageIndexMemo.remove(path);
+            pageLocationsMemo.remove(path);
+        }
+    }
+
     /** The memoized bloom filter input (kind + filter), or empty when absent or unreadable. */
-    public Optional<ColumnBloom> bloom(ColumnPath path) {
+    public synchronized Optional<ColumnBloom> bloom(ColumnPath path) {
         return bloomMemo.computeIfAbsent(path, this::loadBloom);
     }
 
