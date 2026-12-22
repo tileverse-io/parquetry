@@ -18,6 +18,7 @@ package io.tileverse.parquetry.geotools.data;
 import org.geotools.api.filter.Id;
 import org.geotools.api.filter.PropertyIsBetween;
 import org.geotools.api.filter.PropertyIsNull;
+import org.geotools.api.filter.expression.Function;
 import org.geotools.api.filter.spatial.BBOX;
 import org.geotools.api.filter.spatial.Contains;
 import org.geotools.api.filter.spatial.Crosses;
@@ -51,7 +52,9 @@ import org.geotools.filter.Capabilities;
  * leaf is a pre-filter candidate when its operator appears here. The split is intentionally conservative. Advertising
  * an operator does not promise an exact translation; {@link FilterToPredicate} runs afterward and pushes back to the
  * residual anything it cannot express (an unbound property, a non-literal operand, a mismatched binding). Operators
- * that parquetry never pushes - {@code PropertyIsLike}, functions, {@code In} - are deliberately omitted here.
+ * that parquetry never pushes - {@code PropertyIsLike} and {@code In} - are deliberately omitted here. Functions are
+ * admitted to let supported {@code mapGet(map, literal-key)} comparisons reach the translator; every unsupported
+ * function remains residual.
  *
  * <p>{@code Id} is advertised so {@link FilterToPredicate} can lower it to an {@code IN} on the feature id column; it
  * still rides the residual for exact membership.
@@ -67,6 +70,8 @@ final class PushdownFilterCapabilities {
         capabilities.addType(PropertyIsBetween.class);
         capabilities.addType(PropertyIsNull.class);
         capabilities.addType(Id.class);
+        // FilterToPredicate accepts only the narrowly supported functions; every other function remains residual.
+        capabilities.addType(Function.class);
         addSpatialOperators(capabilities);
         addTemporalOperators(capabilities);
         return capabilities;

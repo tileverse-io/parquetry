@@ -30,6 +30,7 @@ import org.geotools.api.feature.simple.SimpleFeature;
 import org.geotools.api.feature.simple.SimpleFeatureType;
 import org.geotools.api.filter.Filter;
 import org.geotools.api.filter.FilterFactory;
+import org.geotools.api.filter.expression.Expression;
 import org.geotools.factory.CommonFactoryFinder;
 import org.geotools.geometry.jts.ReferencedEnvelope;
 import org.junit.jupiter.api.Test;
@@ -58,6 +59,12 @@ class GeoParquetPushdownIT {
                 FileSource.file(file),
                 CatalogOptions.builder().datasetName("example").build());
         return new GeoParquetDataStore(catalog);
+    }
+
+    private static CatalogDataStore nestedStore(Path dir) throws Exception {
+        Path file = dir.resolve("nested.parquet");
+        NestedFixtures.writeSample(file);
+        return new GeoParquetDataStore(NestedFixtures.openCatalog(file));
     }
 
     private static int count(FeatureReader<SimpleFeatureType, SimpleFeature> reader) throws Exception {
@@ -103,6 +110,22 @@ class GeoParquetPushdownIT {
             Filter attribute = FF.equals(FF.property("continent"), FF.literal("Africa"));
             int pushed = count(fs.getReader(new Query("example", attribute)));
             assertThat(pushed).isEqualTo(bruteForceCount(fs, attribute)).isPositive();
+        }
+    }
+
+    @Test
+    void literalKeyMapGetFilterReturnsTheMatchingFeature(@TempDir Path dir) throws Exception {
+        try (CatalogDataStore store = nestedStore(dir)) {
+            CatalogFeatureSource fs = (CatalogFeatureSource) store.getFeatureSource("nested");
+            Expression mapGet = FF.function("mapGet", FF.property("tags"), FF.literal("k2"));
+            Filter filter = FF.equals(mapGet, FF.literal("v2"));
+
+            try (FeatureReader<SimpleFeatureType, SimpleFeature> reader =
+                    fs.getReader(new Query("nested", filter, new String[] {"id"}))) {
+                assertThat(reader.hasNext()).isTrue();
+                assertThat(reader.next().getAttribute("id")).isEqualTo(2);
+                assertThat(reader.hasNext()).isFalse();
+            }
         }
     }
 

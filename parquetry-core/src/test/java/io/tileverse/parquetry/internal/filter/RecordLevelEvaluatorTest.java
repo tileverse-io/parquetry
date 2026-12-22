@@ -17,6 +17,7 @@ package io.tileverse.parquetry.internal.filter;
 
 import static io.tileverse.parquetry.filter.Pred.col;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
@@ -37,6 +38,10 @@ import io.tileverse.parquetry.schema.ColumnPath;
 import io.tileverse.parquetry.testsupport.Wkb;
 
 class RecordLevelEvaluatorTest {
+
+    private static final ColumnPath TAGS = ColumnPath.of("tags");
+    private static final ColumnPath TAG_KEY = ColumnPath.of("tags", "key_value", "key");
+    private static final ColumnPath TAG_VALUE = ColumnPath.of("tags", "key_value", "value");
 
     @Test
     void eqMatchingValueIsTrue() {
@@ -108,6 +113,39 @@ class RecordLevelEvaluatorTest {
     void stringEqMatches() {
         RecordLevelEvaluator.RecordAccessor row = row(Map.of("country", "AR"));
         assertThat(RecordLevelEvaluator.test(col("country").eq("AR"), row)).isTrue();
+    }
+
+    @Test
+    void mapValueMatchesTheValueForTheRequestedKey() {
+        Predicate predicate = new Predicate.MapValue(
+                TAGS, TAG_KEY, new Value.StringVal("highway"), col(TAG_VALUE).eq("residential"));
+
+        assertThat(RecordLevelEvaluator.test(
+                        predicate, row(Map.of("tags", Map.of("name", "Main St", "highway", "residential")))))
+                .isTrue();
+    }
+
+    @Test
+    void mapValueDoesNotCompareAValueFromAnotherKey() {
+        Predicate predicate = new Predicate.MapValue(
+                TAGS, TAG_KEY, new Value.StringVal("highway"), col(TAG_VALUE).eq("residential"));
+
+        assertThat(RecordLevelEvaluator.test(
+                        predicate, row(Map.of("tags", Map.of("name", "residential", "highway", "service")))))
+                .isFalse();
+        assertThat(RecordLevelEvaluator.test(predicate, row(Map.of("tags", Map.of("name", "residential")))))
+                .isFalse();
+    }
+
+    @Test
+    void mapValueRejectsPredicatesThatAddressMultipleValueColumns() {
+        assertThatThrownBy(() -> new Predicate.MapValue(
+                        TAGS,
+                        TAG_KEY,
+                        new Value.StringVal("highway"),
+                        col(TAG_VALUE).eq("service").and(col("other").eq("value"))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("exactly one value column");
     }
 
     @Test

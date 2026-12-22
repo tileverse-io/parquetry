@@ -107,7 +107,8 @@ public final class ColumnIndexEvaluator {
                     Predicate.Spatial _,
                     Predicate.GeometryFilterPredicate _,
                     Predicate.RowIndexExcluded _,
-                    Predicate.Quantified _ -> Optional.empty();
+                    Predicate.Quantified _,
+                    Predicate.MapValue _ -> Optional.empty();
         };
     }
 

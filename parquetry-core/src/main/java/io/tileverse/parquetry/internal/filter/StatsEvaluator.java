@@ -84,6 +84,8 @@ public final class StatsEvaluator {
                 new PruningDecision.NotApplied(TIER, "row-position deletes not handled at STATS tier");
             case Predicate.Quantified(MatchAction match, Predicate leaf) ->
                 evaluateQuantified(match, leaf, columns, rowCount);
+            case Predicate.MapValue _ ->
+                new PruningDecision.NotApplied(TIER, "map-key value comparison requires aligned record evaluation");
         };
     }
 

@@ -47,6 +47,7 @@ import org.geotools.api.filter.PropertyIsLessThanOrEqualTo;
 import org.geotools.api.filter.PropertyIsNotEqualTo;
 import org.geotools.api.filter.PropertyIsNull;
 import org.geotools.api.filter.expression.Expression;
+import org.geotools.api.filter.expression.Function;
 import org.geotools.api.filter.expression.Literal;
 import org.geotools.api.filter.expression.PropertyName;
 import org.geotools.api.filter.identity.Identifier;
@@ -278,6 +279,14 @@ final class FilterToPredicate {
     }
 
     private Optional<Predicate> comparison(BinaryComparisonOperator f, Op op) {
+        Optional<Predicate> mapGet = mapGetComparison(f.getExpression1(), f.getExpression2(), op);
+        if (mapGet.isPresent()) {
+            return mapGet;
+        }
+        mapGet = mapGetComparison(f.getExpression2(), f.getExpression1(), reverse(op));
+        if (mapGet.isPresent()) {
+            return mapGet;
+        }
         Optional<Leaf> leaf = leafColumn(f.getExpression1());
         Optional<Object> value = literal(f.getExpression2());
         if (leaf.isEmpty() || value.isEmpty()) {
@@ -285,6 +294,61 @@ final class FilterToPredicate {
         }
         Leaf column = leaf.get();
         return build(column, op, value.get()).map(predicate -> column.quantify(predicate, f));
+    }
+
+    private Optional<Predicate> mapGetComparison(Expression candidate, Expression literal, Op op) {
+        if (!(candidate instanceof Function function) || !"mapGet".equalsIgnoreCase(function.getName())) {
+            return Optional.empty();
+        }
+        List<Expression> parameters = function.getParameters();
+        if (parameters.size() != 2 || !(parameters.get(0) instanceof PropertyName propertyName)) {
+            return Optional.empty();
+        }
+        Optional<AttributeMapping> mapAttribute = property(propertyName)
+                .filter(attribute -> attribute.nestedType() instanceof org.geotools.data.nested.NestedType.MapType);
+        Optional<Object> keyLiteral = literal(parameters.get(1));
+        Optional<Object> valueLiteral = literal(literal);
+        if (mapAttribute.isEmpty() || keyLiteral.isEmpty() || valueLiteral.isEmpty()) {
+            return Optional.empty();
+        }
+        AttributeMapping map = mapAttribute.orElseThrow();
+        Optional<Leaf> key = mapLeaf(map, "key");
+        Optional<Leaf> value = mapLeaf(map, "value");
+        if (key.isEmpty() || value.isEmpty()) {
+            return Optional.empty();
+        }
+        Optional<Predicate> keyEq = build(key.orElseThrow(), Op.EQ, keyLiteral.orElseThrow());
+        Optional<Predicate> valueComparison = build(value.orElseThrow(), op, valueLiteral.orElseThrow());
+        if (keyEq.isEmpty() || valueComparison.isEmpty() || !(keyEq.orElseThrow() instanceof Predicate.Eq eq)) {
+            return Optional.empty();
+        }
+        return Optional.of(
+                new Predicate.MapValue(map.path(), key.orElseThrow().path(), eq.v(), valueComparison.orElseThrow()));
+    }
+
+    private Optional<Leaf> mapLeaf(AttributeMapping map, String logicalChild) {
+        ColumnPath logical = ColumnPath.parse(map.path().dot() + "." + logicalChild);
+        Optional<ResolvedColumn> resolved = schema.resolve(logical);
+        if (resolved.isEmpty()) {
+            return Optional.empty();
+        }
+        ColumnPath physical = resolved.orElseThrow().physical();
+        return schema.find(physical)
+                .filter(SchemaNode.Primitive.class::isInstance)
+                .map(SchemaNode.Primitive.class::cast)
+                .flatMap(primitive -> FeatureTypeMapper.resolveBinding(primitive.kind(), primitive.logicalType())
+                        .map(binding -> new Leaf(physical, binding, true, primitive.kind(), primitive.logicalType())));
+    }
+
+    private static Op reverse(Op op) {
+        return switch (op) {
+            case EQ -> Op.EQ;
+            case NEQ -> Op.NEQ;
+            case LT -> Op.GT;
+            case LTE -> Op.GTE;
+            case GT -> Op.LT;
+            case GTE -> Op.LTE;
+        };
     }
 
     private Optional<Predicate> between(PropertyIsBetween f) {

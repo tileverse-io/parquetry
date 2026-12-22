@@ -943,11 +943,50 @@ class FilterToPredicateTest {
                     .map(ResolvedColumn::physical)
                     .orElseThrow();
             lastPhysicalLocality = physicalLocality;
+            lastPhysicalMapKey = dataset.schema()
+                    .resolve(ColumnPath.of("tags", "key"))
+                    .map(ResolvedColumn::physical)
+                    .orElseThrow();
+            lastPhysicalMapValue = dataset.schema()
+                    .resolve(ColumnPath.of("tags", "value"))
+                    .map(ResolvedColumn::physical)
+                    .orElseThrow();
             return new FilterToPredicate(mapping, crs);
         }
     }
 
     private static ColumnPath lastPhysicalLocality;
+    private static ColumnPath lastPhysicalMapKey;
+    private static ColumnPath lastPhysicalMapValue;
+
+    @Test
+    void literalKeyMapGetComparisonTranslatesToAlignedMapPredicate(@TempDir Path dir) throws Exception {
+        FilterToPredicate t = nestedTranslator(dir);
+        Expression mapGet = FF.function("mapGet", FF.property("tags"), FF.literal("k2"));
+        Filter f = FF.equals(mapGet, FF.literal("v2"));
+
+        FilterToPredicate.Result r = t.translate(f);
+
+        assertThat(r.residual()).isEqualTo(Filter.INCLUDE);
+        assertThat(r.predicate())
+                .isEqualTo(new Predicate.MapValue(
+                        ColumnPath.of("tags"),
+                        lastPhysicalMapKey,
+                        new Value.StringVal("k2"),
+                        Pred.col(lastPhysicalMapValue).eq("v2")));
+    }
+
+    @Test
+    void dynamicMapGetKeyRemainsResidual(@TempDir Path dir) throws Exception {
+        FilterToPredicate t = nestedTranslator(dir);
+        Expression mapGet = FF.function("mapGet", FF.property("tags"), FF.property("id"));
+        Filter f = FF.equals(mapGet, FF.literal("v2"));
+
+        FilterToPredicate.Result r = t.translate(f);
+
+        assertThat(r.predicate()).isEqualTo((Predicate) Predicate.ALWAYS_TRUE);
+        assertThat(r.residual()).isEqualTo(f);
+    }
 
     @Test
     void nestedEqualsTranslatesToAnyQuantifiedOnPhysicalLeaf(@TempDir Path dir) throws Exception {
