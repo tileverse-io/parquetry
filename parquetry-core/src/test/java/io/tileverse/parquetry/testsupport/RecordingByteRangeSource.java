@@ -98,6 +98,13 @@ public final class RecordingByteRangeSource implements ByteRangeSource {
         return false;
     }
 
+    /** Number of physical read requests overlapping {@code [start, end)}. */
+    public synchronized long readCountIn(long start, long end) {
+        return reads.stream()
+                .filter(read -> read[0] < end && start < read[0] + read[1])
+                .count();
+    }
+
     /**
      * How many distinct bytes of the span {@code [start, end)} were touched by the recorded reads. Bytes fetched twice
      * count once, which makes the number comparable between two reads of the same file.

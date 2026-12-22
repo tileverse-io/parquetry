@@ -110,6 +110,17 @@ class PageIndexLearnerTest {
     }
 
     @Test
+    void completeOutputChunksLearnAfterThePredicateStage() {
+        PageIndexLearner learner = learnerFor(LAST_PAGE);
+
+        learner.learn(survivor(1), wholeChunks(1, ID));
+        assertThat(sink.columnsOf(1)).containsExactly(ordinalOf(ID));
+
+        learner.learn(survivor(1), wholeChunks(1, NAME));
+        assertThat(sink.columnsOf(1)).containsExactlyInAnyOrder(ordinalOf(ID), ordinalOf(NAME));
+    }
+
+    @Test
     void allRowsPassingLearnsNothing() {
         Predicate eachId = col(ID).gtEq(0L);
         BitSet learnable = learnableRowGroups(eachId);

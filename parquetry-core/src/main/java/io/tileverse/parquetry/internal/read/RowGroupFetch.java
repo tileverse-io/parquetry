@@ -16,6 +16,8 @@
 package io.tileverse.parquetry.internal.read;
 
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import io.tileverse.parquetry.io.SegmentPool.Pooled;
 
@@ -28,9 +30,8 @@ import lombok.NonNull;
  */
 public final class RowGroupFetch implements AutoCloseable {
 
-    private final List<Pooled> buffers;
     private final List<FetchedColumnChunk> columns;
-    private final BudgetReservation reservation;
+    private final List<SharedBuffers> owners;
     private final long fetchNanos;
     private boolean closed;
 
@@ -39,10 +40,47 @@ public final class RowGroupFetch implements AutoCloseable {
             @NonNull List<FetchedColumnChunk> columns,
             @NonNull BudgetReservation reservation,
             long fetchNanos) {
-        this.buffers = List.copyOf(buffers);
         this.columns = List.copyOf(columns);
-        this.reservation = reservation;
+        this.owners = List.of(new SharedBuffers(buffers, reservation));
         this.fetchNanos = fetchNanos;
+    }
+
+    private RowGroupFetch(List<FetchedColumnChunk> columns, List<SharedBuffers> owners, long fetchNanos) {
+        this.columns = List.copyOf(columns);
+        this.owners = List.copyOf(owners);
+        this.fetchNanos = fetchNanos;
+    }
+
+    RowGroupFetch retain(Set<io.tileverse.parquetry.schema.ColumnPath> paths) {
+        List<FetchedColumnChunk> retained =
+                columns.stream().filter(column -> paths.contains(column.path())).toList();
+        if (retained.isEmpty()) {
+            return null;
+        }
+        owners.forEach(SharedBuffers::retain);
+        return new RowGroupFetch(retained, owners, 0L);
+    }
+
+    static RowGroupFetch combine(RowGroupFetch fetched, RowGroupFetch retained) {
+        if (retained == null) {
+            return fetched;
+        }
+        if (fetched == null) {
+            return retained;
+        }
+        java.util.Map<io.tileverse.parquetry.schema.ColumnPath, FetchedColumnChunk> byPath = new java.util.HashMap<>();
+        retained.columns.forEach(column -> byPath.put(column.path(), column));
+        fetched.columns.forEach(column -> byPath.put(column.path(), column));
+        List<FetchedColumnChunk> ordered = new java.util.ArrayList<>(byPath.values());
+        List<SharedBuffers> allOwners = new java.util.ArrayList<>(retained.owners);
+        allOwners.addAll(fetched.owners);
+        retained.closed = true;
+        fetched.closed = true;
+        return new RowGroupFetch(ordered, allOwners, fetched.fetchNanos);
+    }
+
+    RowGroupFetch reorder(List<FetchedColumnChunk> ordered) {
+        return new RowGroupFetch(ordered, owners, fetchNanos);
     }
 
     /** The projected column chunk views, in projected-leaf order. */
@@ -64,13 +102,35 @@ public final class RowGroupFetch implements AutoCloseable {
             return;
         }
         closed = true;
-        for (Pooled buffer : buffers) {
-            try {
-                buffer.close();
-            } catch (RuntimeException _) {
-                // best-effort cleanup; a chronic leak shows up in pool accounting
-            }
+        owners.forEach(SharedBuffers::release);
+    }
+
+    private static final class SharedBuffers {
+        private final List<Pooled> buffers;
+        private final BudgetReservation reservation;
+        private final AtomicInteger references = new AtomicInteger(1);
+
+        SharedBuffers(List<Pooled> buffers, BudgetReservation reservation) {
+            this.buffers = List.copyOf(buffers);
+            this.reservation = reservation;
         }
-        reservation.release();
+
+        void retain() {
+            references.incrementAndGet();
+        }
+
+        void release() {
+            if (references.decrementAndGet() != 0) {
+                return;
+            }
+            for (Pooled buffer : buffers) {
+                try {
+                    buffer.close();
+                } catch (RuntimeException _) {
+                    // best-effort release
+                }
+            }
+            reservation.release();
+        }
     }
 }

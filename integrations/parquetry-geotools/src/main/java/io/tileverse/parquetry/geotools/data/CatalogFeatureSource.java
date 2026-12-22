@@ -43,6 +43,7 @@ import org.locationtech.jts.geom.Geometry;
 
 import io.tileverse.parquetry.catalog.DatasetCatalog;
 import io.tileverse.parquetry.data.ReadOptions;
+import io.tileverse.parquetry.data.ReadStrategy;
 import io.tileverse.parquetry.dataset.GeoParquetDataset;
 import io.tileverse.parquetry.dataset.ParquetDataset;
 import io.tileverse.parquetry.format.BoundingBox;
@@ -128,7 +129,7 @@ final class CatalogFeatureSource extends ContentFeatureSource {
         if (t.postFilter() != Filter.INCLUDE) {
             return -1;
         }
-        long raw = dataset().count(t.predicate(), ReadOptions.DEFAULTS);
+        long raw = dataset().count(t.predicate(), readOptions());
         // Clamp to Integer.MAX_VALUE; realistic GeoParquet files are smaller.
         int count = raw > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) raw;
         if (!hasOffset(query) && !query.isMaxFeaturesUnlimited()) {
@@ -162,7 +163,7 @@ final class CatalogFeatureSource extends ContentFeatureSource {
         // and callers use it per request: prefer the statistics-only estimate over an exact answer that may scan.
         Optional<BoundingBox> bbox = dataset().estimatedBounds(t.predicate());
         if (bbox.isEmpty()) {
-            bbox = dataset().bounds(t.predicate(), ReadOptions.DEFAULTS);
+            bbox = dataset().bounds(t.predicate(), readOptions());
         }
         if (bbox.isEmpty()) {
             return null;
@@ -262,11 +263,19 @@ final class CatalogFeatureSource extends ContentFeatureSource {
         return Optional.of(new ScreenMapReadProbe(screenMap));
     }
 
-    private static ReadOptions readOptionsFor(Optional<ScreenMapReadProbe> probe) {
+    private ReadOptions readOptions() {
+        ReadStrategy strategy = ((CatalogDataStore) getDataStore()).readStrategy();
+        return strategy == ReadStrategy.SINGLE_PASS
+                ? ReadOptions.DEFAULTS
+                : ReadOptions.builder().readStrategy(strategy).build();
+    }
+
+    private ReadOptions readOptionsFor(Optional<ScreenMapReadProbe> probe) {
+        ReadOptions options = readOptions();
         if (probe.isEmpty()) {
-            return ReadOptions.DEFAULTS;
+            return options;
         }
-        return ReadOptions.builder().spatialReadProbe(probe.orElseThrow()).build();
+        return options.toBuilder().spatialReadProbe(probe.orElseThrow()).build();
     }
 
     /**

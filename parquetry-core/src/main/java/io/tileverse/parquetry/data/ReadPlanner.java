@@ -115,6 +115,26 @@ final class ReadPlanner {
                 learner);
     }
 
+    /** Reprojects an existing query plan for decode without firing a second set of planning events. */
+    ReadPlan replanForDecode(Predicate predicate, Projection scanProjection, ReadPlan base) {
+        List<RowGroupChunks> chunks = base.chunks();
+        Optional<long[]> fileOffsets = fileOffsetsForRowPositions(predicate, chunks);
+        ReadOptions silent = base.observation().options().toBuilder()
+                .queryObserver(QueryObserver.NONE)
+                .build();
+        ExplainPlan explainPlan = evaluate(predicate, scanProjection, silent, chunks, fileOffsets);
+        PageIndexLearner learner = learnerFor(explainPlan, chunks, learnedPagesFor(silent));
+        return new ReadPlan(
+                footer.fileSchema(),
+                readResources,
+                spatialReadGates,
+                chunks,
+                explainPlan,
+                fileOffsets,
+                base.observation(),
+                learner);
+    }
+
     /**
      * Runs the filter pipeline for an explain of {@code predicate} over {@code scanProjection} and returns its plan. It
      * reads no clock and tallies no fetch. The observer of {@code options} receives the planned events and never the
@@ -203,12 +223,16 @@ final class ReadPlanner {
      * {@code accumulator}. A chunk without an offset index in the footer takes its pages from {@code learned}.
      */
     private List<RowGroupChunks> rowGroupChunks(FetchAccumulator accumulator, LearnedPageIndexes learned) {
-        IndexSectionLoader loader = indexSectionLoader(accumulator);
         int rowGroupCount = footer.compactFooter().rowGroupCount();
         List<RowGroupChunks> chunks = new ArrayList<>(rowGroupCount);
         for (int rowGroupIndex = 0; rowGroupIndex < rowGroupCount; rowGroupIndex++) {
             chunks.add(RowGroupChunks.of(
-                    footer.compactFooter(), rowGroupIndex, footer.leafIndex(), footer.fileSchema(), loader, learned));
+                    footer.compactFooter(),
+                    rowGroupIndex,
+                    footer.leafIndex(),
+                    footer.fileSchema(),
+                    indexSectionLoader(accumulator),
+                    learned));
         }
         return chunks;
     }
