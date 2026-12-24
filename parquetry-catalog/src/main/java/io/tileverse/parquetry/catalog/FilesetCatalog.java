@@ -159,8 +159,13 @@ public final class FilesetCatalog implements DatasetCatalog {
      * @throws java.io.UncheckedIOException if the source fails to list
      */
     public static FilesetCatalog openPerFile(FileSource source) {
+        return openPerFile(source, CatalogOptions.defaults());
+    }
+
+    public static FilesetCatalog openPerFile(FileSource source, CatalogOptions options) {
         requireSource(source);
-        return openEnumerating(source, FilesetCatalog::fileEntriesByDatasetName);
+        Objects.requireNonNull(options, "options");
+        return openEnumerating(source, files -> withOptions(fileEntriesByDatasetName(files), options));
     }
 
     /**
@@ -183,10 +188,31 @@ public final class FilesetCatalog implements DatasetCatalog {
      * @throws java.io.UncheckedIOException if the source fails to list
      */
     public static FilesetCatalog openPerPartition(FileSource source, OptionalInt partitionDepth) {
+        return openPerPartition(source, partitionDepth, CatalogOptions.defaults());
+    }
+
+    public static FilesetCatalog openPerPartition(
+            FileSource source, OptionalInt partitionDepth, CatalogOptions options) {
         requireSource(source);
         Objects.requireNonNull(partitionDepth, "partitionDepth");
+        Objects.requireNonNull(options, "options");
         requireNonNegativeDepth(source, partitionDepth);
-        return openEnumerating(source, files -> partitionsByDatasetName(source.root(), files, partitionDepth));
+        return openEnumerating(
+                source, files -> withOptions(partitionsByDatasetName(source.root(), files, partitionDepth), options));
+    }
+
+    private static SequencedMap<String, PendingDataset> withOptions(
+            SequencedMap<String, PendingDataset> datasets, CatalogOptions options) {
+        SequencedMap<String, PendingDataset> configured = new LinkedHashMap<>();
+        datasets.forEach((name, pending) -> configured.put(
+                name,
+                new PendingDataset(
+                        pending.files(),
+                        CatalogOptions.builder()
+                                .datasetName(name)
+                                .spatialCoverings(options.spatialCoverings())
+                                .build())));
+        return configured;
     }
 
     /**
@@ -268,7 +294,11 @@ public final class FilesetCatalog implements DatasetCatalog {
     // S1181: an Error must close the byte sources this build opened before it propagates unchanged; none is swallowed.
     @SuppressWarnings("java:S1181")
     private ParquetDataset buildLazily(PendingDataset pending) {
-        List<ConcurrentFooterGather.GatheredFile> gathered = ConcurrentFooterGather.gather(pending.files());
+        OpenOptions openOptions = OpenOptions.builder()
+                .spatialCoverings(pending.options().spatialCoverings())
+                .build();
+        List<ConcurrentFooterGather.GatheredFile> gathered =
+                ConcurrentFooterGather.gather(pending.files(), openOptions);
         List<ByteRangeSource> opened = gathered.stream()
                 .map(ConcurrentFooterGather.GatheredFile::source)
                 .toList();
@@ -335,7 +365,17 @@ public final class FilesetCatalog implements DatasetCatalog {
         FilesetDataset.PartitionContext partitions =
                 new FilesetDataset.PartitionContext(augmentedSchema, partitioning, perFilePartitions, stats);
         return new FilesetDataset(
-                name, union, singleFile, partitions, opened, locations, caps, aggregatedGeo, OpenOptions.DEFAULTS);
+                name,
+                union,
+                singleFile,
+                partitions,
+                opened,
+                locations,
+                caps,
+                aggregatedGeo,
+                OpenOptions.builder()
+                        .spatialCoverings(options.spatialCoverings())
+                        .build());
     }
 
     /**

@@ -56,6 +56,7 @@ import io.tileverse.parquetry.schema.ColumnPath;
 import io.tileverse.parquetry.schema.ParquetSchema;
 import io.tileverse.parquetry.schema.StandardLists;
 import io.tileverse.parquetry.schema.geo.geoparquet.GeometryColumns;
+import io.tileverse.parquetry.schema.geo.geoparquet.SpatialCoveringOverrides;
 
 import lombok.NonNull;
 
@@ -89,6 +90,7 @@ public final class ParquetFileReader {
     private final FooterMetadata footer;
     private final ReadPlanner readPlanner;
     private final SpatialReadGates spatialReadGates;
+    private final SpatialCoveringOverrides spatialCoverings;
 
     // Held for an encrypted file; the footer-decryption path that reads it is not wired in yet.
     @SuppressWarnings("java:S1068")
@@ -98,8 +100,11 @@ public final class ParquetFileReader {
             ByteRangeSource source,
             FooterMetadata footerMetadata,
             ParquetRuntime runtime,
-            Optional<DecryptionKeyRetriever> decryptionKeyRetriever) {
+            Optional<DecryptionKeyRetriever> decryptionKeyRetriever,
+            SpatialCoveringOverrides spatialCoverings) {
         this.footer = footerMetadata;
+        spatialCoverings.validate(footer.fileSchema(), footer.geoMetadata());
+        this.spatialCoverings = spatialCoverings;
         this.spatialReadGates = new SpatialReadGates(
                 footer.primaryGeometry(), footer.spatialBounds(), footer.fileSchema(), footer.geoMetadata());
         ReadResources readResources = new ReadResources(source, footer.fileSchema(), runtime);
@@ -115,7 +120,7 @@ public final class ParquetFileReader {
      * Optional.empty())}.
      */
     public static ParquetFileReader open(@NonNull ByteRangeSource source) {
-        return open(source, ParquetRuntime.defaultRuntime(), Optional.empty());
+        return open(source, ParquetRuntime.defaultRuntime(), Optional.empty(), SpatialCoveringOverrides.NONE);
     }
 
     /**
@@ -127,8 +132,17 @@ public final class ParquetFileReader {
             @NonNull ByteRangeSource source,
             @NonNull ParquetRuntime runtime,
             @NonNull Optional<DecryptionKeyRetriever> decryptionKeyRetriever) {
+        return open(source, runtime, decryptionKeyRetriever, SpatialCoveringOverrides.NONE);
+    }
+
+    /** Opens a reader with trusted external bbox coverings, in addition to any GeoParquet metadata. */
+    public static ParquetFileReader open(
+            @NonNull ByteRangeSource source,
+            @NonNull ParquetRuntime runtime,
+            @NonNull Optional<DecryptionKeyRetriever> decryptionKeyRetriever,
+            @NonNull SpatialCoveringOverrides spatialCoverings) {
         FooterMetadata footerMetadata = footerMetadataOf(source, decryptionKeyRetriever);
-        return new ParquetFileReader(source, footerMetadata, runtime, decryptionKeyRetriever);
+        return new ParquetFileReader(source, footerMetadata, runtime, decryptionKeyRetriever, spatialCoverings);
     }
 
     /**
@@ -301,7 +315,7 @@ public final class ParquetFileReader {
      * geometry. A file without covering keeps its spatial leaf for the record-level WKB path.
      */
     private Predicate lowerSpatialPredicates(Predicate predicate) {
-        return SpatialCoveringRewrite.expand(predicate, footer.fileSchema(), footer.geoMetadata());
+        return SpatialCoveringRewrite.expand(predicate, footer.fileSchema(), footer.geoMetadata(), spatialCoverings);
     }
 
     /**

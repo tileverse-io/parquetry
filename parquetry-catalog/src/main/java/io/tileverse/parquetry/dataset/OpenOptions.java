@@ -20,6 +20,7 @@ import java.util.Optional;
 import io.tileverse.parquetry.data.ReadOptions;
 import io.tileverse.parquetry.internal.read.DecryptionKeyRetriever;
 import io.tileverse.parquetry.runtime.ParquetRuntime;
+import io.tileverse.parquetry.schema.geo.geoparquet.SpatialCoveringOverrides;
 
 import lombok.NonNull;
 
@@ -29,9 +30,17 @@ import lombok.NonNull;
  * which is per-call query policy.
  */
 public record OpenOptions(
-        @NonNull ParquetRuntime runtime, @NonNull Optional<DecryptionKeyRetriever> decryptionKeyRetriever) {
+        @NonNull ParquetRuntime runtime,
+        @NonNull Optional<DecryptionKeyRetriever> decryptionKeyRetriever,
+        @NonNull SpatialCoveringOverrides spatialCoverings) {
 
-    /** Default runtime, no decryption. */
+    /** Source-compatible constructor for callers compiled against runtime and decryption options only. */
+    public OpenOptions(
+            @NonNull ParquetRuntime runtime, @NonNull Optional<DecryptionKeyRetriever> decryptionKeyRetriever) {
+        this(runtime, decryptionKeyRetriever, SpatialCoveringOverrides.NONE);
+    }
+
+    /** Default runtime, no decryption and no external spatial coverings. */
     public static final OpenOptions DEFAULTS = builder().build();
 
     public static Builder builder() {
@@ -41,6 +50,7 @@ public record OpenOptions(
     public static final class Builder {
         private ParquetRuntime runtime = ParquetRuntime.defaultRuntime();
         private Optional<DecryptionKeyRetriever> decryptionKeyRetriever = Optional.empty();
+        private SpatialCoveringOverrides spatialCoverings = SpatialCoveringOverrides.NONE;
 
         private Builder() {}
 
@@ -54,8 +64,13 @@ public record OpenOptions(
             return this;
         }
 
+        public Builder spatialCoverings(@NonNull SpatialCoveringOverrides spatialCoverings) {
+            this.spatialCoverings = spatialCoverings;
+            return this;
+        }
+
         public OpenOptions build() {
-            return new OpenOptions(runtime, decryptionKeyRetriever);
+            return new OpenOptions(runtime, decryptionKeyRetriever, spatialCoverings);
         }
     }
 }

@@ -46,6 +46,7 @@ import io.tileverse.parquetry.schema.geo.geoparquet.ColumnCrs;
 import io.tileverse.parquetry.schema.geo.geoparquet.Covering;
 import io.tileverse.parquetry.schema.geo.geoparquet.GeoColumn;
 import io.tileverse.parquetry.schema.geo.geoparquet.GeoParquetMetadata;
+import io.tileverse.parquetry.schema.geo.geoparquet.SpatialCoveringOverrides;
 
 class SpatialCoveringRewriteTest {
 
@@ -133,6 +134,34 @@ class SpatialCoveringRewriteTest {
         Predicate rewritten = SpatialCoveringRewrite.expand(spatial, schema, Optional.empty());
 
         assertThat(rewritten).isSameAs(spatial);
+    }
+
+    @Test
+    void explicitCoveringWorksWithoutGeoMetadataAndKeepsExactGeometryRefinement() {
+        Predicate spatial = Pred.col("geometry").bboxIntersects(Bbox.of2d(0, 0, 10, 10));
+        BboxCovering covering = new BboxCovering(XMIN, XMAX, YMIN, YMAX, Optional.empty(), Optional.empty());
+        SpatialCoveringOverrides overrides = new SpatialCoveringOverrides(Map.of(ColumnPath.of("geometry"), covering));
+
+        Predicate rewritten = SpatialCoveringRewrite.expand(spatial, schema, Optional.empty(), overrides);
+
+        assertThat(rewritten).isInstanceOf(Predicate.And.class);
+        assertThat(Predicate.columns(rewritten)).contains(XMIN, XMAX, YMIN, YMAX, ColumnPath.of("geometry"));
+        assertThat(((Predicate.And) rewritten).children()).contains(spatial);
+    }
+
+    @Test
+    void explicitCoveringKeepsUnusableBoundsAsCandidatesForGeometryRefinement() {
+        Predicate spatial = Pred.col("geometry").bboxIntersects(Bbox.of2d(0, 0, 10, 10));
+        BboxCovering covering = new BboxCovering(XMIN, XMAX, YMIN, YMAX, Optional.empty(), Optional.empty());
+        SpatialCoveringOverrides overrides = new SpatialCoveringOverrides(Map.of(ColumnPath.of("geometry"), covering));
+
+        Predicate rewritten = SpatialCoveringRewrite.expand(spatial, schema, Optional.empty(), overrides);
+
+        Predicate coarse = ((Predicate.And) rewritten).children().getFirst();
+        assertThat(coarse).isInstanceOf(Predicate.Or.class);
+        assertThat(((Predicate.Or) coarse).children())
+                .anySatisfy(branch -> assertThat(branch).isInstanceOf(Predicate.And.class))
+                .anySatisfy(branch -> assertThat(branch).isInstanceOf(Predicate.Or.class));
     }
 
     @Test

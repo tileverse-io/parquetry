@@ -59,6 +59,17 @@ import io.tileverse.parquetry.testkit.TestCorpus;
 
 class GeoParquetDataStoreFactoryTest {
 
+    @Test
+    void exposesOptionalSpatialCoveringsParameter() {
+        GeoParquetDataStoreFactory factory = new GeoParquetDataStoreFactory();
+
+        assertThat(factory.getParametersInfo()).anySatisfy(param -> {
+            assertThat(param.key).isEqualTo("spatial-coverings");
+            assertThat(param.required).isFalse();
+            assertThat(param.type).isEqualTo(String.class);
+        });
+    }
+
     private static final String CORPUS_FILE = "geoparquet/examples/example.parquet";
 
     private static final String ALLTYPES_FILE = "parquet-testing/data/alltypes_plain.parquet";
