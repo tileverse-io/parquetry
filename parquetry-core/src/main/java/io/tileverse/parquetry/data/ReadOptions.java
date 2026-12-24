@@ -49,6 +49,8 @@ import lombok.NonNull;
  *     unchanged. A page left out of the fetch is never header-walked either, hence it counts toward neither
  *     {@code pagesDecoded} nor {@code pagesPruned} in the read stats (see
  *     {@link io.tileverse.parquetry.observe.RowGroupRead})
+ * @param readStrategy physical execution strategy. Defaults to {@link ReadStrategy#SINGLE_PASS}; staged predicate-first
+ *     acquisition and late materialization are explicitly opt-in
  * @param queryObserver receives query and row-group boundary callbacks; never {@code null} (defaults to
  *     {@link QueryObserver#NONE})
  * @param batchSize maximum row count per emitted batch on the {@code readBatches(...)} path; empty means each batch is
@@ -63,6 +65,7 @@ public record ReadOptions(
         boolean useBloomFilter,
         boolean useRecordLevelFilter,
         boolean usePageNarrowedFetch,
+        @NonNull ReadStrategy readStrategy,
         @NonNull QueryObserver queryObserver,
         @NonNull OptionalInt batchSize,
         @NonNull Optional<SpatialReadProbe> spatialReadProbe) {
@@ -71,6 +74,31 @@ public record ReadOptions(
         if (batchSize.isPresent() && batchSize.getAsInt() <= 0) {
             throw new IllegalArgumentException("batchSize must be > 0 when present, got " + batchSize.getAsInt());
         }
+    }
+
+    /**
+     * Source-compatible constructor retaining the pre-strategy signature. It selects the original single-pass execution
+     * strategy.
+     */
+    public ReadOptions(
+            boolean useStatsFilter,
+            boolean useColumnIndexFilter,
+            boolean useBloomFilter,
+            boolean useRecordLevelFilter,
+            boolean usePageNarrowedFetch,
+            QueryObserver queryObserver,
+            OptionalInt batchSize,
+            Optional<SpatialReadProbe> spatialReadProbe) {
+        this(
+                useStatsFilter,
+                useColumnIndexFilter,
+                useBloomFilter,
+                useRecordLevelFilter,
+                usePageNarrowedFetch,
+                ReadStrategy.SINGLE_PASS,
+                queryObserver,
+                batchSize,
+                spatialReadProbe);
     }
 
     /** Sensible defaults: all tiers on, no observer, natural batch size. */
@@ -91,6 +119,7 @@ public record ReadOptions(
         builder.useBloomFilter = useBloomFilter;
         builder.useRecordLevelFilter = useRecordLevelFilter;
         builder.usePageNarrowedFetch = usePageNarrowedFetch;
+        builder.readStrategy = readStrategy;
         builder.queryObserver = queryObserver;
         builder.batchSize = batchSize;
         builder.spatialReadProbe = spatialReadProbe;
@@ -105,6 +134,7 @@ public record ReadOptions(
         private boolean useBloomFilter = true;
         private boolean useRecordLevelFilter = true;
         private boolean usePageNarrowedFetch = true;
+        private ReadStrategy readStrategy = ReadStrategy.SINGLE_PASS;
         private QueryObserver queryObserver = QueryObserver.NONE;
         private OptionalInt batchSize = OptionalInt.empty();
         private Optional<SpatialReadProbe> spatialReadProbe = Optional.empty();
@@ -133,6 +163,12 @@ public record ReadOptions(
 
         public Builder usePageNarrowedFetch(boolean v) {
             this.usePageNarrowedFetch = v;
+            return this;
+        }
+
+        /** Selects the physical execution strategy; the default is the original single-pass pipeline. */
+        public Builder readStrategy(@NonNull ReadStrategy strategy) {
+            this.readStrategy = strategy;
             return this;
         }
 
@@ -170,6 +206,7 @@ public record ReadOptions(
                     useBloomFilter,
                     useRecordLevelFilter,
                     usePageNarrowedFetch,
+                    readStrategy,
                     queryObserver,
                     batchSize,
                     spatialReadProbe);

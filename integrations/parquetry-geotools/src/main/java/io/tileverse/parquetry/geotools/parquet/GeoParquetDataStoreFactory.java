@@ -32,6 +32,7 @@ import io.tileverse.parquetry.catalog.CatalogCapabilities;
 import io.tileverse.parquetry.catalog.CatalogOptions;
 import io.tileverse.parquetry.catalog.DatasetCatalog;
 import io.tileverse.parquetry.catalog.FilesetCatalog;
+import io.tileverse.parquetry.data.ReadStrategy;
 import io.tileverse.parquetry.dataset.ParquetDataset;
 import io.tileverse.parquetry.geotools.data.StorageParams;
 import io.tileverse.parquetry.io.FileSource;
@@ -74,6 +75,14 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
                     + " gives one layer per theme, with a 'type' attribute. 0 gives one layer per folder above the"
                     + " partitions.",
             false);
+    public static final Param READ_STRATEGY = new Param(
+            "read-strategy",
+            String.class,
+            "Physical read strategy: 'single-pass' preserves the original execution pipeline (default); 'staged'"
+                    + " enables predicate-first physical acquisition and late materialization.",
+            false,
+            "single-pass",
+            Map.of(Parameter.OPTIONS, Arrays.asList("single-pass", "staged")));
 
     private static final String PARQUET_EXTENSION = ".parquet";
 
@@ -109,7 +118,8 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
 
     @Override
     public Param[] getParametersInfo() {
-        return StorageParams.withStorageParams(GEOPARQUET_URI, NAMESPACE, FID, LAYER_GROUPING, PARTITION_DEPTH);
+        return StorageParams.withStorageParams(
+                GEOPARQUET_URI, NAMESPACE, FID, LAYER_GROUPING, PARTITION_DEPTH, READ_STRATEGY);
     }
 
     @Override
@@ -133,6 +143,7 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
         OptionalInt partitionDepth = partitionDepth(params);
         String namespace = (String) NAMESPACE.lookUp(params);
         String fidColumn = (String) FID.lookUp(params);
+        ReadStrategy readStrategy = readStrategy((String) READ_STRATEGY.lookUp(params));
 
         Properties storageProps = StorageParams.toProperties(params);
         DatasetCatalog catalog = openCatalog(datasetUri, layers, partitionDepth, storageProps);
@@ -144,6 +155,7 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
         if (fidColumn != null) {
             store.setFidColumn(fidColumn);
         }
+        store.setReadStrategy(readStrategy);
         return store;
     }
 
@@ -257,6 +269,16 @@ public final class GeoParquetDataStoreFactory implements DataStoreFactorySpi {
             throw new IOException("partition-depth must not be negative: " + depth);
         }
         return OptionalInt.of(depth);
+    }
+
+    private static ReadStrategy readStrategy(String value) throws IOException {
+        if (value == null || value.isBlank() || "single-pass".equalsIgnoreCase(value.trim())) {
+            return ReadStrategy.SINGLE_PASS;
+        }
+        if ("staged".equalsIgnoreCase(value.trim())) {
+            return ReadStrategy.STAGED;
+        }
+        throw new IOException("unsupported read-strategy value '" + value + "': use 'single-pass' or 'staged'");
     }
 
     // The GeoTools parse failure does not name the parameter, and the store form shows only this message.

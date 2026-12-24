@@ -62,11 +62,8 @@ import lombok.NonNull;
  * unchanged, and every lookup still goes through it. A missing section, a non-primitive column, or a read failure all
  * degrade to {@link Optional#empty()}; the read still succeeds with that tier off for the column.
  *
- * <p>This view is confined to the calling thread, together with the {@link IndexSectionLoader} behind it: one loader
- * serves every row-group view of a read and holds the bytes of its last batch in a mutable map. Index sections are
- * loaded during filter evaluation and mask building, both of which run on the consumer thread before decode workers
- * start; neither the view nor the loader holds state touched by decode workers. A future change that loads sections
- * from a worker thread would need to guard the memo below and that map.
+ * <p>This view is confined to the calling thread. Staged reads execute row groups sequentially, and filter planning
+ * completes before decode workers start.
  *
  * <p>{@link #chunk}, {@link #ordinalOf}, {@link #primitiveKind}, {@link #logicalType}, {@link #isFlat},
  * {@link #numRows} and {@link #rowGroupIndex} read only the schema, its leaf index and the footer. They memoize
@@ -347,6 +344,15 @@ public final class RowGroupChunks {
             return pageIndexMemo.get(path);
         }
         return pageLocationsMemo.computeIfAbsent(path, this::loadPageLocations);
+    }
+
+    /** Makes a newly stored learned index visible to later plans sharing this row-group view. */
+    void refreshLearnedPageIndex(ColumnPath path) {
+        Optional<ChunkMeta> chunk = chunk(path);
+        if (chunk.isPresent() && chunk.orElseThrow().offsetIndexOffset().isEmpty()) {
+            pageIndexMemo.remove(path);
+            pageLocationsMemo.remove(path);
+        }
     }
 
     /** The memoized bloom filter input (kind + filter), or empty when absent or unreadable. */

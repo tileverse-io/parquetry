@@ -21,13 +21,16 @@ import java.util.Optional;
 import java.util.Set;
 
 import io.tileverse.parquetry.filter.Predicate;
+import io.tileverse.parquetry.filter.RowPositionSet;
 import io.tileverse.parquetry.filter.RowRanges;
 import io.tileverse.parquetry.filter.explain.ExplainPlan;
 import io.tileverse.parquetry.filter.explain.RowGroupPlan;
+import io.tileverse.parquetry.internal.read.BatchForm;
 import io.tileverse.parquetry.internal.read.MaskedScan;
 import io.tileverse.parquetry.internal.read.PageIndexLearner;
 import io.tileverse.parquetry.internal.read.ParallelDecodeCoordinator;
 import io.tileverse.parquetry.internal.read.ParallelDecodeCoordinator.DecodeObservation;
+import io.tileverse.parquetry.internal.read.RetainedRowGroupChunks;
 import io.tileverse.parquetry.internal.read.RowGroupChunks;
 import io.tileverse.parquetry.internal.read.RowGroupGate;
 import io.tileverse.parquetry.internal.read.RowGroupPlanner;
@@ -105,6 +108,14 @@ final class ReadPlan {
     /** The predicate of the query, as normalized by the filter pipeline. */
     Predicate normalized() {
         return explainPlan.normalizedPredicate();
+    }
+
+    QueryObservation observation() {
+        return observation;
+    }
+
+    long fileOffset(int rowGroupIndex) {
+        return fileOffsets()[rowGroupIndex];
     }
 
     /** Returns the per-row filter, or {@code null} when the predicate is trivially true (nothing to evaluate). */
@@ -204,6 +215,14 @@ final class ReadPlan {
      * coordinator for a planned query.
      */
     ParallelDecodeCoordinator decode(List<RowGroupSurvivor> survivors, DecodeShape shape) {
+        return decode(survivors, shape, null, RetainedRowGroupChunks.Mode.NONE);
+    }
+
+    ParallelDecodeCoordinator decode(
+            List<RowGroupSurvivor> survivors,
+            DecodeShape shape,
+            RetainedRowGroupChunks retainedChunks,
+            RetainedRowGroupChunks.Mode retentionMode) {
         ReadOptions options = observation.options();
         List<Optional<RowMask>> masks = decodeMasks(survivors);
         List<RowPositionSynthesis> rowPositions = rowPositionSyntheses(survivors, shape.rowPositionColumns());
@@ -223,7 +242,111 @@ final class ReadPlan {
                 rowPositions,
                 rowGroupGate,
                 planner,
-                learner);
+                learner,
+                retainedChunks,
+                retentionMode);
+    }
+
+    /**
+     * Decodes the output columns of one row group after its record predicate has already produced {@code selected}. The
+     * fetch projection contains output leaves only; when every output leaf has an offset index, the retained row ranges
+     * also narrow the physical page fetch. Predicate chunks are deliberately absent from this second phase.
+     */
+    ParallelDecodeCoordinator decodeSelectedOutput(
+            RowGroupSurvivor selected,
+            ParquetSchema outputDecodeSchema,
+            ParquetSchema outputSchema,
+            List<RowPositionColumn> rowPositionColumns,
+            ColumnPath selectionPosition,
+            boolean observeOutput,
+            RetainedRowGroupChunks retainedChunks) {
+        ReadOptions options = observation.options();
+        RowRanges selectedRows = selected.survivingRows().orElseThrow();
+        long base = fileOffset(selected.index());
+        Predicate selection = new Predicate.RowIndexExcluded(
+                selectionPosition, new RejectedPositions(selectedRows, base, selected.numRows()));
+        Set<ColumnPath> driver = Set.of(outputDecodeSchema.leafColumns().getFirst());
+        MaskedScan scan = new MaskedScan(ScanStages.of(selection, driver, fileSchema), outputSchema);
+
+        List<RowPositionColumn> allPositions = new ArrayList<>(rowPositionColumns.size() + 1);
+        allPositions.add(RowPositionColumn.position(selectionPosition, 0L));
+        allPositions.addAll(rowPositionColumns);
+        RowGroupSurvivor full = new RowGroupSurvivor(selected.chunks(), Optional.empty(), true);
+        List<RowGroupSurvivor> one = List.of(full);
+        List<RowPositionSynthesis> positions = rowPositionSyntheses(one, allPositions);
+        Optional<RowMask> outputMask =
+                options.useColumnIndexFilter() && RowMasks.allFlat(fileSchema, outputDecodeSchema.leafColumns())
+                        ? RowMasks.maskFor(selected.chunks(), selectedRows, outputDecodeSchema.leafColumns())
+                        : Optional.empty();
+        return readResources.newDecodeCoordinator(
+                one,
+                outputDecodeSchema,
+                List.of(outputMask),
+                options,
+                Optional.of(scan),
+                BatchForm.LEVELS,
+                observation.fetchAccumulator(),
+                observeOutput ? observation.decodeObservation(true) : DecodeObservation.NONE,
+                positions,
+                Optional.empty(),
+                Optional.empty(),
+                learner,
+                retainedChunks,
+                RetainedRowGroupChunks.Mode.REUSE);
+    }
+
+    /** Absolute positions rejected by the second phase: every row in this group except the retained ranges. */
+    private record RejectedPositions(RowRanges selected, long base, long rowCount) implements RowPositionSet {
+
+        @Override
+        public boolean contains(long pos) {
+            long relative = pos - base;
+            return relative >= 0 && relative < rowCount && !selected(relative);
+        }
+
+        @Override
+        public boolean intersects(long lo, long hiExclusive) {
+            long from = Math.max(lo, base);
+            long to = Math.min(hiExclusive, base + rowCount);
+            return from < to && selectedCount(from - base, to - base) < to - from;
+        }
+
+        @Override
+        public boolean containsRange(long lo, long hiExclusive) {
+            if (lo >= hiExclusive) {
+                return true;
+            }
+            return lo >= base && hiExclusive <= base + rowCount && selectedCount(lo - base, hiExclusive - base) == 0;
+        }
+
+        @Override
+        public long cardinality() {
+            return rowCount - selected.totalRows();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return cardinality() == 0;
+        }
+
+        private boolean selected(long relative) {
+            return selectedCount(relative, relative + 1) == 1;
+        }
+
+        private long selectedCount(long from, long to) {
+            long count = 0;
+            for (RowRanges.Range range : selected.ranges()) {
+                long first = Math.max(from, range.first());
+                long lastExclusive = Math.min(to, range.last() + 1);
+                if (first < lastExclusive) {
+                    count += lastExclusive - first;
+                }
+                if (range.first() >= to) {
+                    break;
+                }
+            }
+            return count;
+        }
     }
 
     /**
