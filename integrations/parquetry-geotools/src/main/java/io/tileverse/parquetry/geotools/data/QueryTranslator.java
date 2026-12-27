@@ -20,14 +20,17 @@ import java.util.List;
 import java.util.Set;
 
 import org.geotools.api.data.Query;
+import org.geotools.api.feature.type.GeometryDescriptor;
 import org.geotools.api.filter.Filter;
 import org.geotools.api.filter.FilterFactory;
 import org.geotools.api.filter.Id;
 import org.geotools.api.filter.expression.PropertyName;
 import org.geotools.factory.CommonFactoryFinder;
 import org.geotools.filter.Capabilities;
+import org.geotools.filter.expression.SimpleFeaturePropertyAccessorFactory;
 import org.geotools.filter.visitor.CapabilitiesFilterSplitter;
 import org.geotools.filter.visitor.DefaultFilterVisitor;
+import org.geotools.filter.visitor.DuplicatingFilterVisitor;
 
 import io.tileverse.parquetry.filter.Predicate;
 import io.tileverse.parquetry.filter.Projection;
@@ -42,6 +45,10 @@ import io.tileverse.parquetry.schema.ColumnPath;
  * <p>The split runs in two passes. {@link CapabilitiesFilterSplitter} first does a coarse pre/post separation against
  * {@link PushdownFilterCapabilities}; then {@link FilterToPredicate} translates the pre-part exactly, returning its own
  * residual for anything it cannot express. The two residuals combine into the post-filter.
+ *
+ * <p>A GeoTools filter refers to the default geometry by the empty property name. The name of the default geometry
+ * attribute replaces it before the split. The pushed predicate, the post-filter and the projection then refer to the
+ * geometry by the same attribute name.
  */
 final class QueryTranslator {
 
@@ -57,6 +64,9 @@ final class QueryTranslator {
     private static final Capabilities CAPABILITIES = PushdownFilterCapabilities.create();
     private static final FilterFactory FF = CommonFactoryFinder.getFilterFactory();
 
+    /** The property name of the default geometry in a GeoTools filter: the empty string. */
+    private static final String DEFAULT_GEOMETRY_NAME = SimpleFeaturePropertyAccessorFactory.DEFAULT_GEOMETRY_NAME;
+
     private final Mapping mapping;
     private final FilterToPredicate translator;
 
@@ -66,7 +76,8 @@ final class QueryTranslator {
     }
 
     TranslatedQuery translate(Query query) {
-        Filter filter = query.getFilter() == null ? Filter.INCLUDE : query.getFilter();
+        Filter queryFilter = query.getFilter() == null ? Filter.INCLUDE : query.getFilter();
+        Filter filter = nameDefaultGeometry(queryFilter);
         requireFeatureIdColumnForIdFilter(filter);
         Filter preCandidate = coarsePreFilter(filter);
         Filter coarsePost = coarsePostFilter(filter);
@@ -74,6 +85,19 @@ final class QueryTranslator {
         Filter postFilter = and(coarsePost, translated.residual());
         Projection readProjection = readProjection(query, postFilter);
         return new TranslatedQuery(translated.predicate(), postFilter, readProjection, query.getPropertyNames());
+    }
+
+    /**
+     * Replaces the empty property name with the name of the default geometry attribute. The filter is returned as is
+     * when it does not have the empty name, or when the feature type has no geometry.
+     */
+    private Filter nameDefaultGeometry(Filter filter) {
+        GeometryDescriptor defaultGeometry = mapping.featureType().getGeometryDescriptor();
+        if (defaultGeometry == null || !attributeNames(filter).contains(DEFAULT_GEOMETRY_NAME)) {
+            return filter;
+        }
+        DefaultGeometryNamer namer = new DefaultGeometryNamer(defaultGeometry.getLocalName());
+        return (Filter) filter.accept(namer, null);
     }
 
     private Filter coarsePreFilter(Filter filter) {
@@ -176,6 +200,23 @@ final class QueryTranslator {
             return a;
         }
         return FF.and(List.of(a, b));
+    }
+
+    /** Copies a filter, with the default geometry attribute named where the filter has the empty property name. */
+    private static final class DefaultGeometryNamer extends DuplicatingFilterVisitor {
+        private final String defaultGeometryName;
+
+        DefaultGeometryNamer(String defaultGeometryName) {
+            this.defaultGeometryName = defaultGeometryName;
+        }
+
+        @Override
+        public Object visit(PropertyName expression, Object extraData) {
+            if (DEFAULT_GEOMETRY_NAME.equals(expression.getPropertyName())) {
+                return getFactory(extraData).property(defaultGeometryName);
+            }
+            return super.visit(expression, extraData);
+        }
     }
 
     /** Records a marker into the {@code Set} passed as visitor data when the filter contains an {@link Id} node. */

@@ -17,12 +17,19 @@ package io.tileverse.parquetry.geotools.data;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
 
+import org.geotools.api.data.FeatureReader;
 import org.geotools.api.data.Query;
+import org.geotools.api.data.Transaction;
+import org.geotools.api.feature.simple.SimpleFeature;
 import org.geotools.api.feature.simple.SimpleFeatureType;
 import org.geotools.api.feature.type.Name;
+import org.geotools.api.filter.Filter;
+import org.geotools.api.filter.FilterFactory;
+import org.geotools.factory.CommonFactoryFinder;
 import org.geotools.geometry.jts.ReferencedEnvelope;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -38,6 +45,8 @@ import io.tileverse.parquetry.testkit.TestCorpus;
  * validation, proving the base store publishes any catalog dataset - geo or attribute-only - as a feature type.
  */
 class CatalogDataStoreTest {
+
+    private static final FilterFactory FF = CommonFactoryFinder.getFilterFactory();
 
     @Test
     void exposesTypeNameSchemaCountAndBounds(@TempDir Path dir) throws Exception {
@@ -69,6 +78,34 @@ class CatalogDataStoreTest {
     }
 
     /** A bare subclass with no dataset validation, standing in for the abstract base store. */
+    // GeoTools filters refer to the default geometry by the empty property name, and this type has no geometry.
+    @Test
+    void emptyNameOnAttributeOnlyType(@TempDir Path dir) throws Exception {
+        try (CatalogDataStore store = openBaseStore(nonGeoCatalog(dir))) {
+            Filter isNull = FF.isNull(FF.property(""));
+            Filter equalsZero = FF.equals(FF.property(""), FF.literal(0));
+
+            int all = readCount(store, Filter.INCLUDE);
+
+            assertThat(all).isPositive();
+            assertThat(readCount(store, isNull)).isEqualTo(all);
+            assertThat(readCount(store, equalsZero)).isZero();
+        }
+    }
+
+    private static int readCount(CatalogDataStore store, Filter filter) throws IOException {
+        Query query = new Query("plain", filter, new String[] {"id"});
+        int count = 0;
+        try (FeatureReader<SimpleFeatureType, SimpleFeature> reader =
+                store.getFeatureReader(query, Transaction.AUTO_COMMIT)) {
+            while (reader.hasNext()) {
+                reader.next();
+                count++;
+            }
+        }
+        return count;
+    }
+
     private static CatalogDataStore openBaseStore(DatasetCatalog catalog) {
         return new CatalogDataStore(catalog) {};
     }
