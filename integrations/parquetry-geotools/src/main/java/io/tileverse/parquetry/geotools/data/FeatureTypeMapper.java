@@ -35,6 +35,7 @@ import org.geotools.api.referencing.crs.CoordinateReferenceSystem;
 import org.geotools.data.nested.NestedType;
 import org.geotools.data.nested.NestedType.ListType;
 import org.geotools.feature.simple.SimpleFeatureTypeBuilder;
+import org.geotools.util.factory.Hints;
 import org.locationtech.jts.geom.Geometry;
 
 import io.tileverse.parquetry.format.LogicalType;
@@ -222,20 +223,34 @@ final class FeatureTypeMapper {
         return mapScalarField(path, primitive.kind(), logical, ftb);
     }
 
-    /** Adds a geometry attribute descriptor and returns its mapping. */
+    /**
+     * Adds a geometry attribute descriptor and returns its mapping. The binding comes from the geometry types declared
+     * in the geo metadata, and a declared Z or ZM dimension is recorded as {@link Hints#COORDINATE_DIMENSION} in the
+     * user data of the descriptor.
+     */
     private static AttributeMapping mapGeometryField(
             ColumnPath path,
             Optional<LogicalType> logical,
             Optional<GeoParquetMetadata> geo,
             SimpleFeatureTypeBuilder ftb) {
         String attrName = path.dot();
+        DeclaredGeometryTypes types = DeclaredGeometryTypes.of(declaredGeometryTypes(path, geo));
+        Class<? extends Geometry> binding = types.binding();
         Optional<CoordinateReferenceSystem> crs = resolveCrs(path, logical, geo);
+        types.coordinateDimension().ifPresent(dimension -> ftb.userData(Hints.COORDINATE_DIMENSION, dimension));
         if (crs.isPresent()) {
-            ftb.add(attrName, Geometry.class, crs.get());
+            ftb.add(attrName, binding, crs.get());
         } else {
-            ftb.add(attrName, Geometry.class);
+            ftb.add(attrName, binding);
         }
-        return new AttributeMapping(attrName, path, true, Geometry.class);
+        return new AttributeMapping(attrName, path, true, binding);
+    }
+
+    /** The geometry types declared for a column in the geo metadata, empty (unknown) when nothing declares them. */
+    private static List<String> declaredGeometryTypes(ColumnPath path, Optional<GeoParquetMetadata> geo) {
+        return geo.flatMap(g -> Optional.ofNullable(g.columns().get(path.dot())))
+                .map(GeoColumn::geometryTypes)
+                .orElse(List.of());
     }
 
     /** Adds a scalar attribute descriptor and returns its mapping, or empty when the kind has no natural binding. */

@@ -18,6 +18,8 @@ package io.tileverse.parquetry.geotools.data;
 import java.io.IOException;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 import org.geotools.api.feature.type.Name;
 import org.geotools.data.store.ContentDataStore;
@@ -45,6 +47,12 @@ public abstract class CatalogDataStore extends ContentDataStore implements AutoC
     /** Name of the column to use as the feature id, or null to auto-detect a column named {@code "id"}. */
     private volatile String fidColumn;
 
+    /**
+     * One conformance per type name, shared by the feature sources of a type: GeoTools creates a feature source per
+     * request, and a geometry type mismatch is logged once per type.
+     */
+    private final ConcurrentMap<String, GeometryConformance> conformances = new ConcurrentHashMap<>();
+
     /** Creates a store backed by the given catalog. The store takes ownership of the catalog. */
     protected CatalogDataStore(DatasetCatalog catalog) {
         this.catalog = Objects.requireNonNull(catalog, "catalog");
@@ -69,7 +77,8 @@ public abstract class CatalogDataStore extends ContentDataStore implements AutoC
 
     @Override
     protected ContentFeatureSource createFeatureSource(ContentEntry entry) throws IOException {
-        return new CatalogFeatureSource(entry, catalog);
+        GeometryConformance conformance = conformances.computeIfAbsent(entry.getTypeName(), GeometryConformance::new);
+        return new CatalogFeatureSource(entry, catalog, conformance);
     }
 
     /** Returns the catalog backing this store. */

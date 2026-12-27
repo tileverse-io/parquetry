@@ -20,6 +20,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -29,9 +30,11 @@ import java.util.UUID;
 import java.util.stream.Stream;
 
 import org.geotools.api.data.FeatureReader;
+import org.geotools.api.feature.FeatureFactory;
 import org.geotools.api.feature.simple.SimpleFeature;
 import org.geotools.api.feature.simple.SimpleFeatureType;
 import org.geotools.api.feature.type.GeometryDescriptor;
+import org.geotools.factory.CommonFactoryFinder;
 import org.geotools.feature.simple.SimpleFeatureBuilder;
 import org.locationtech.jts.geom.Geometry;
 
@@ -54,6 +57,12 @@ import io.tileverse.parquetry.schema.PrimitiveKind;
  *
  * <p>When the read runs through a substituting {@link ScreenMapReadProbe}, the substitutes queued by it are emitted
  * ahead of the next row, as features holding only their geometry.
+ *
+ * <p>Geometries are fitted to the binding of their attribute by a {@link GeometryConformance}. A geometry outside the
+ * declared types is kept as decoded: the feature builder would convert it to the binding and lose its shape, turning a
+ * {@code MultiPoint} in a {@code Point} attribute into its centroid. GeoTools wraps this reader to reproject the
+ * features, and to reorder the attributes of a sorted query. Those wrappers use a feature builder and may still reshape
+ * the geometry.
  */
 final class DatasetFeatureReader implements FeatureReader<SimpleFeatureType, SimpleFeature> {
 
@@ -61,7 +70,10 @@ final class DatasetFeatureReader implements FeatureReader<SimpleFeatureType, Sim
     private final List<AttributeMapping> attributes;
     private final Optional<AttributeMapping> fidAttribute;
     private final Map<ColumnPath, Integer> geometrySrids;
+    private final GeometryConformance conformance;
     private final SimpleFeatureBuilder builder;
+    private final FeatureFactory featureFactory = CommonFactoryFinder.getFeatureFactory(null);
+    private final List<KeptGeometry> keptGeometries = new ArrayList<>();
     private final MemorySegmentWkbReader wkbReader = new MemorySegmentWkbReader();
     private final Stream<ParquetRecord> stream;
     private final Iterator<ParquetRecord> rows;
@@ -69,11 +81,15 @@ final class DatasetFeatureReader implements FeatureReader<SimpleFeatureType, Sim
     private final Optional<AttributeMapping> primaryGeometry;
     private long syntheticId;
 
+    /** A geometry of the current row outside the binding of its attribute, kept as decoded. */
+    private record KeptGeometry(String attributeName, Geometry geometry) {}
+
     @SuppressWarnings("java:S107") // cohesive read collaborators; a parameter object would only relocate the arity
     DatasetFeatureReader(
             SimpleFeatureType readType,
             List<AttributeMapping> attributes,
             Map<ColumnPath, Integer> geometrySrids,
+            GeometryConformance conformance,
             ParquetDataset dataset,
             Predicate predicate,
             Projection projection,
@@ -83,6 +99,7 @@ final class DatasetFeatureReader implements FeatureReader<SimpleFeatureType, Sim
         this.featureType = readType;
         this.attributes = attributes;
         this.geometrySrids = geometrySrids;
+        this.conformance = conformance;
         this.fidAttribute = fidAttribute;
         this.probe = probe;
         this.primaryGeometry = primaryGeometryOf(readType, attributes);
@@ -121,10 +138,34 @@ final class DatasetFeatureReader implements FeatureReader<SimpleFeatureType, Sim
             throw new NoSuchElementException();
         }
         ParquetRecord row = rows.next();
+        keptGeometries.clear();
         for (AttributeMapping attr : attributes) {
-            builder.set(attr.name(), attributeValue(row, attr));
+            Object value = attributeValue(row, attr);
+            if (isOutsideBinding(attr, value)) {
+                keptGeometries.add(new KeptGeometry(attr.name(), (Geometry) value));
+                builder.set(attr.name(), null);
+            } else {
+                builder.set(attr.name(), value);
+            }
         }
-        return builder.buildFeature(featureId(row));
+        SimpleFeature feature = builder.buildFeature(featureId(row));
+        if (keptGeometries.isEmpty()) {
+            return feature;
+        }
+        return withKeptGeometries(feature);
+    }
+
+    private static boolean isOutsideBinding(AttributeMapping attr, Object value) {
+        return value instanceof Geometry geometry && !attr.binding().isInstance(geometry);
+    }
+
+    /** The feature with the geometries of {@link #keptGeometries} in the attributes left null in the builder. */
+    private SimpleFeature withKeptGeometries(SimpleFeature built) {
+        Object[] values = built.getAttributes().toArray();
+        for (KeptGeometry kept : keptGeometries) {
+            values[featureType.indexOf(kept.attributeName())] = kept.geometry();
+        }
+        return featureFactory.createSimpleFeature(values, featureType, built.getID());
     }
 
     private boolean hasPendingSubstitute() {
@@ -132,17 +173,18 @@ final class DatasetFeatureReader implements FeatureReader<SimpleFeatureType, Sim
     }
 
     /**
-     * One feature standing for a whole sub-pixel unit: the probe's pixel-sized shape as the primary geometry, stamped
-     * with the column's SRID like a decoded one, every other attribute null, and a sequence id.
+     * One feature standing for a whole sub-pixel unit: the probe's pixel-sized shape as the primary geometry, fitted to
+     * its binding and stamped with the column's SRID like a decoded one, every other attribute null, and a sequence id.
      */
     private SimpleFeature substituteFeature(Geometry shape) {
         AttributeMapping geometry = primaryGeometry.orElseThrow(
                 () -> new IllegalStateException("a substitute needs the primary geometry in the read type"));
+        Geometry conformed = conformance.conform(shape, geometry.binding());
         Integer srid = geometrySrids.get(geometry.path());
         if (srid != null) {
-            shape.setSRID(srid);
+            conformed.setSRID(srid);
         }
-        builder.set(geometry.name(), shape);
+        builder.set(geometry.name(), conformed);
         return builder.buildFeature(Long.toString(syntheticId++));
     }
 
@@ -258,9 +300,13 @@ final class DatasetFeatureReader implements FeatureReader<SimpleFeatureType, Sim
         throw new IllegalStateException("temporal attribute is not a time or timestamp: " + attr.name());
     }
 
-    /** Decodes the geometry column in place from the record's WKB and stamps the column's EPSG SRID when resolved. */
+    /**
+     * Decodes the geometry column in place from the record's WKB, fits it to the binding of the attribute, and stamps
+     * the column's EPSG SRID when resolved.
+     */
     private Geometry decodeGeometry(ParquetRecord row, AttributeMapping attr) {
-        Geometry geometry = row.readBinary(attr.path(), wkbReader::read);
+        Geometry decoded = row.readBinary(attr.path(), wkbReader::read);
+        Geometry geometry = conformance.conform(decoded, attr.binding());
         Integer srid = geometrySrids.get(attr.path());
         if (geometry != null && srid != null) {
             geometry.setSRID(srid);

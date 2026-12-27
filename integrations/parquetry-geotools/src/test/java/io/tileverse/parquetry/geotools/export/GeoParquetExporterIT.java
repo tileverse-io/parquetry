@@ -80,8 +80,8 @@ class GeoParquetExporterIT {
 
             assertBindingsMatch(featureType, readType);
             assertThat(bindingOf(readType, "geom"))
-                    .as("a geometry attribute always reads back bound to the generic Geometry type")
-                    .isEqualTo(Geometry.class);
+                    .as("a Point attribute reads back bound to the type declared by the written file")
+                    .isEqualTo(Point.class);
             assertThat(CRS.equalsIgnoreMetadata(readType.getCoordinateReferenceSystem(), CRS.decode("EPSG:4326", true)))
                     .as("the geometry attribute CRS decodes as EPSG:4326")
                     .isTrue();
@@ -307,8 +307,8 @@ class GeoParquetExporterIT {
 
     /**
      * Asserts every non-geometry attribute reads back with the exact same Java binding it was written with. A geometry
-     * attribute is skipped: the reader always widens it to {@link Geometry}, regardless of the concrete JTS type it was
-     * written with.
+     * attribute is skipped: its binding comes from the geometry types declared in the file, and a file without rows
+     * declares none.
      */
     private static void assertBindingsMatch(SimpleFeatureType sourceType, SimpleFeatureType readType) {
         for (AttributeDescriptor sourceDescriptor : sourceType.getAttributeDescriptors()) {

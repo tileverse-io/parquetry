@@ -27,6 +27,8 @@ import org.locationtech.jts.geom.MultiPolygon;
 import org.locationtech.jts.geom.Point;
 import org.locationtech.jts.geom.Polygon;
 
+import io.tileverse.parquetry.schema.geo.geoparquet.GeometryTypeName;
+
 /**
  * The geometry family of a substitute feature, chosen from the GeoParquet {@code geometry_types} declared for the
  * primary column to let the renderer's symbolizers see the family for which the style was written. A single declared
@@ -74,9 +76,11 @@ final class SubstituteShapes {
         return true;
     }
 
-    /** The type name without its dimension suffix: {@code "Polygon Z"} reads as {@code "Polygon"}. */
+    /**
+     * The type name without its dimension suffix: {@code "Polygon Z"} reads as {@code "Polygon"}. An unrecognized name
+     * keeps its spelling and falls back to the polygon family.
+     */
     private static String baseName(String type) {
-        int space = type.indexOf(' ');
-        return space < 0 ? type : type.substring(0, space);
+        return GeometryTypeName.parse(type).map(GeometryTypeName::base).orElse(type);
     }
 }
