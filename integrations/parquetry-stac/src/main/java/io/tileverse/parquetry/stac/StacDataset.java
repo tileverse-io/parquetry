@@ -21,7 +21,9 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -827,10 +829,39 @@ public final class StacDataset implements GeoParquetDataset {
             return Optional.empty();
         }
         try {
-            return Optional.of(GeoParquetMetadata.parse(geoJson));
+            return Optional.of(withUnknownGeometryTypes(GeoParquetMetadata.parse(geoJson)));
         } catch (RuntimeException _) {
             return Optional.empty();
         }
+    }
+
+    /**
+     * The geo metadata of the first part, with the geometry types of each column left unknown. The parts of a
+     * collection share a schema, but one part may hold points and another multipoints or polygons. The first part
+     * cannot tell the geometry types of the others.
+     */
+    private static GeoParquetMetadata withUnknownGeometryTypes(GeoParquetMetadata geo) {
+        Map<String, GeoColumn> columns = new LinkedHashMap<>();
+        for (Map.Entry<String, GeoColumn> entry : geo.columns().entrySet()) {
+            columns.put(entry.getKey(), withUnknownGeometryTypes(entry.getValue()));
+        }
+        return switch (geo) {
+            case GeoParquetMetadata.V1_0 v -> new GeoParquetMetadata.V1_0(v.version(), v.primaryColumn(), columns);
+            case GeoParquetMetadata.V1_1 v -> new GeoParquetMetadata.V1_1(v.version(), v.primaryColumn(), columns);
+            case GeoParquetMetadata.V2 v -> new GeoParquetMetadata.V2(v.version(), v.primaryColumn(), columns);
+        };
+    }
+
+    private static GeoColumn withUnknownGeometryTypes(GeoColumn column) {
+        return new GeoColumn(
+                column.encoding(),
+                List.of(),
+                column.crs(),
+                column.edges(),
+                column.orientation(),
+                column.bbox(),
+                column.epoch(),
+                column.covering());
     }
 
     private static Optional<BoundingBox> primaryBbox(GeoParquetMetadata geo) {

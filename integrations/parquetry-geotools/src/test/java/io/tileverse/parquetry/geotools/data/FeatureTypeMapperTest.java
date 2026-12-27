@@ -39,12 +39,14 @@ import org.geotools.data.nested.NestedType.ListType;
 import org.geotools.data.nested.NestedType.MapType;
 import org.geotools.data.nested.NestedType.StructType;
 import org.geotools.referencing.CRS;
+import org.geotools.util.factory.Hints;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.locationtech.jts.geom.Geometry;
+import org.locationtech.jts.geom.MultiPolygon;
 import org.locationtech.jts.geom.Point;
 
 import io.tileverse.parquetry.catalog.FilesetCatalog;
@@ -258,9 +260,11 @@ class FeatureTypeMapperTest {
                     FeatureTypeMapper.map("example", null, ds.schema(), geo, null, Map.of());
             SimpleFeatureType ft = mapping.featureType();
 
+            // the file declares ["Polygon", "MultiPolygon"]
             GeometryDescriptor geom = ft.getGeometryDescriptor();
             assertThat(geom).isNotNull();
-            assertThat(geom.getType().getBinding()).isAssignableFrom(Geometry.class);
+            assertThat(geom.getType().getBinding()).isEqualTo(MultiPolygon.class);
+            assertThat(attribute(mapping, geom.getLocalName()).binding()).isEqualTo(MultiPolygon.class);
             assertThat(ft.getCoordinateReferenceSystem()).isNotNull();
 
             assertThat(ft.getAttributeDescriptors())
@@ -326,7 +330,7 @@ class FeatureTypeMapperTest {
         GeometryDescriptor geom = ft.getGeometryDescriptor();
         assertThat(geom).isNotNull();
         assertThat(geom.getLocalName()).isEqualTo("geometry");
-        assertThat(geom.getType().getBinding()).isAssignableFrom(Geometry.class);
+        assertThat(geom.getType().getBinding()).isEqualTo(Point.class);
     }
 
     private static FeatureTypeMapper.Mapping mapNestedFixture(Path dir) throws Exception {
@@ -408,6 +412,48 @@ class FeatureTypeMapperTest {
 
         assertThat(crs).isNotNull();
         assertThat(CRS.getAxisOrder(crs)).isEqualTo(CRS.AxisOrder.EAST_NORTH);
+    }
+
+    @Test
+    void zRecordsCoordinateDimension() {
+        FeatureTypeMapper.Mapping mapping = mapGeomDeclaring("[\"Point Z\"]");
+
+        GeometryDescriptor geom = mapping.featureType().getGeometryDescriptor();
+        assertThat(geom.getType().getBinding()).isEqualTo(Point.class);
+        assertThat(geom.getUserData()).containsEntry(Hints.COORDINATE_DIMENSION, 3);
+    }
+
+    @Test
+    void noTypesLeaveNoDimension() {
+        FeatureTypeMapper.Mapping mapping = mapGeomDeclaring("[]");
+
+        GeometryDescriptor geom = mapping.featureType().getGeometryDescriptor();
+        assertThat(geom.getType().getBinding()).isEqualTo(Geometry.class);
+        assertThat(attribute(mapping, "geom").binding()).isEqualTo(Geometry.class);
+        assertThat(geom.getUserData()).doesNotContainKey(Hints.COORDINATE_DIMENSION);
+    }
+
+    // Iceberg tables and plain Parquet files have a geometry annotation and no geo metadata.
+    @Test
+    void noGeoMetadataBindsGeometry() {
+        ParquetSchema schema = schemaWithNativeGeometry(Optional.empty());
+
+        FeatureTypeMapper.Mapping mapping =
+                FeatureTypeMapper.map("native", null, schema, Optional.empty(), null, Map.of());
+
+        GeometryDescriptor geom = mapping.featureType().getGeometryDescriptor();
+        assertThat(geom.getType().getBinding()).isEqualTo(Geometry.class);
+        assertThat(geom.getUserData()).doesNotContainKey(Hints.COORDINATE_DIMENSION);
+    }
+
+    /** Maps a schema with one geometry column {@code geom} whose geo metadata declares {@code typesJson}. */
+    private static FeatureTypeMapper.Mapping mapGeomDeclaring(String typesJson) {
+        ParquetSchema schema = schemaWithNativeGeometry(Optional.empty());
+        String geoJson = """
+                {"version":"1.1.0","primary_column":"geom","columns":{"geom":{"encoding":"WKB",\
+                "geometry_types":%s}}}""".formatted(typesJson);
+        return FeatureTypeMapper.map(
+                "typed", null, schema, Optional.of(GeoParquetMetadata.parse(geoJson)), null, Map.of());
     }
 
     private static ParquetSchema schemaWithDecimalAmount() {

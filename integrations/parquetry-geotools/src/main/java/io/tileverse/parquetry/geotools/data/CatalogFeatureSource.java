@@ -32,7 +32,6 @@ import org.geotools.api.feature.type.GeometryDescriptor;
 import org.geotools.api.filter.Filter;
 import org.geotools.data.FilteringFeatureReader;
 import org.geotools.data.MaxFeatureReader;
-import org.geotools.data.ReTypeFeatureReader;
 import org.geotools.data.store.ContentEntry;
 import org.geotools.data.store.ContentFeatureSource;
 import org.geotools.data.util.ScreenMap;
@@ -66,15 +65,19 @@ final class CatalogFeatureSource extends ContentFeatureSource {
 
     private final DatasetCatalog catalog;
 
+    /** Shared by the feature sources of this type, to log a geometry type mismatch once. */
+    private final GeometryConformance conformance;
+
     /**
      * Lazily built on first call; protected by the instance monitor so concurrent schema resolution does not duplicate
      * work.
      */
     private FeatureTypeMapper.Mapping mapping;
 
-    CatalogFeatureSource(ContentEntry entry, DatasetCatalog catalog) {
+    CatalogFeatureSource(ContentEntry entry, DatasetCatalog catalog, GeometryConformance conformance) {
         super(entry, Query.ALL);
         this.catalog = catalog;
+        this.conformance = conformance;
     }
 
     private ParquetDataset dataset() {
@@ -216,6 +219,7 @@ final class CatalogFeatureSource extends ContentFeatureSource {
                 readType,
                 readAttributes,
                 m.geometrySrids(),
+                conformance,
                 dataset(),
                 t.predicate(),
                 t.readProjection(),
@@ -229,7 +233,7 @@ final class CatalogFeatureSource extends ContentFeatureSource {
 
         SimpleFeatureType targetType = targetType(m, t);
         if (!readType.equals(targetType)) {
-            reader = new ReTypeFeatureReader(reader, targetType);
+            reader = new RetypingFeatureReader(reader, targetType);
         }
 
         return applyLimit(reader, query);

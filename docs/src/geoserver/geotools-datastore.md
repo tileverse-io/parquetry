@@ -151,9 +151,13 @@ With a feature id column, `Id` filters work, and the read uses them to skip row 
 | `BYTE_ARRAY` holding strings, or other bytes | `String` or `byte[]` |
 | `UUID` | `UUID` |
 | A struct, a map or a list | `Map` or `List` |
-| A geometry column | a JTS geometry, in the coordinate reference system declared by the file |
+| A geometry column | `Point`, `MultiPolygon` or another JTS class, from the geometry types declared by the files, in the coordinate reference system declared by the file |
 
 An `INT96` column, the legacy timestamp of Spark and Impala files, is left out of the feature type.
+
+The class of a geometry attribute comes from the `geometry_types` in the GeoParquet metadata of the files. If the files declare `Polygon` and `MultiPolygon`, the attribute is a `MultiPolygon`, and the store returns each polygon as a `MultiPolygon` with one member. The same holds for points and lines. Any other mix of types makes the attribute a plain `Geometry`. The same happens with `GeometryCollection`, or when one of the files does not declare its types. STAC collections and Iceberg tables always have a plain `Geometry`.
+
+Some files declare the wrong types. If a geometry does not fit the class of the attribute, the store returns it as stored and logs a warning. GeoTools and GeoServer may still convert it to that class and change its shape, for example when they reproject the layer. To avoid it, correct the `geometry_types` of the file.
 
 The `bbox` covering column of a GeoParquet file is not an attribute. A geometry column without a declared coordinate reference system is read as `OGC:CRS84`, the GeoParquet default. A coordinate reference system unknown to GeoTools leaves the attribute without one, and the store logs it.
 

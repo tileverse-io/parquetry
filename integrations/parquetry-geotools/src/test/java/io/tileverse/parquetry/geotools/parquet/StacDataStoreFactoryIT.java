@@ -24,8 +24,10 @@ import java.util.Map;
 import org.geotools.api.data.DataStore;
 import org.geotools.api.data.DataStoreFactorySpi;
 import org.geotools.api.data.DataStoreFinder;
+import org.geotools.api.feature.simple.SimpleFeatureType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.locationtech.jts.geom.Geometry;
 
 class StacDataStoreFactoryIT {
 
@@ -98,6 +100,29 @@ class StacDataStoreFactoryIT {
         DataStore store = factory.createDataStore(params);
         try {
             assertThat(store.getTypeNames()).containsExactly("building");
+        } finally {
+            store.dispose();
+        }
+    }
+
+    // An item cannot tell the geometry types held by the other items.
+    @Test
+    void jsonCatalogBindsGeometry(@TempDir Path tempDir) throws Exception {
+        assertBindsGeometry(StacFixtures.writeOvertureMini(tempDir));
+    }
+
+    @Test
+    void itemTableBindsGeometry(@TempDir Path tempDir) throws Exception {
+        assertBindsGeometry(StacFixtures.writeItemTable(tempDir));
+    }
+
+    private static void assertBindsGeometry(Path catalog) throws Exception {
+        Map<String, Object> params =
+                Map.of(StacDataStoreFactory.STAC_URI.key, catalog.toUri().toString());
+        DataStore store = new StacDataStoreFactory().createDataStore(params);
+        try {
+            SimpleFeatureType schema = store.getSchema("building");
+            assertThat(schema.getGeometryDescriptor().getType().getBinding()).isEqualTo(Geometry.class);
         } finally {
             store.dispose();
         }

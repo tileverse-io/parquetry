@@ -38,6 +38,7 @@ import io.tileverse.parquetry.filter.Projection;
 import io.tileverse.parquetry.record.ParquetRecord;
 import io.tileverse.parquetry.runtime.ParquetRuntime;
 import io.tileverse.parquetry.schema.ColumnPath;
+import io.tileverse.parquetry.schema.geo.geoparquet.GeoColumn;
 
 import io.tileverse.stac.StacFormatException;
 
@@ -72,6 +73,28 @@ class StacDatasetTest {
                 assertThat(full).isEqualTo(6);
                 long filtered = countRows(dataset, eastOnly);
                 assertThat(filtered).isEqualTo(2);
+            } finally {
+                dataset.closeResources();
+            }
+        }
+    }
+
+    // The first part declares Point; the other parts may hold other types.
+    @Test
+    void geometryTypesUnknown(@TempDir Path dir) throws Exception {
+        StacPointParquet.writePoints(dir.resolve("west.parquet"), "geometry", new double[][] {{0, 0}});
+        StacPointParquet.writePoints(dir.resolve("east.parquet"), "geometry", new double[][] {{100, 0}});
+
+        try (ContainerStorages storages = new ContainerStorages(new Properties())) {
+            List<StacItemRef> refs = List.of(
+                    new StacItemRef("west", dir.resolve("west.parquet").toUri().toString()),
+                    new StacItemRef("east", dir.resolve("east.parquet").toUri().toString()));
+            List<double[]> bboxes = List.of(new double[] {0, 0, 0, 0}, new double[] {100, 0, 100, 0});
+            StacDataset dataset = new StacDataset("building", "geometry", refs, bboxes, storages, OpenOptions.DEFAULTS);
+            try {
+                GeoColumn geometry =
+                        dataset.geoMetadata().orElseThrow().columns().get("geometry");
+                assertThat(geometry.geometryTypes()).isEmpty();
             } finally {
                 dataset.closeResources();
             }
