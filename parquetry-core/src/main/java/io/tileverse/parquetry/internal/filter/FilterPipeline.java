@@ -172,6 +172,27 @@ public final class FilterPipeline {
         Optional<ColumnBloom> get(ColumnPath path);
     }
 
+    /**
+     * Reads the bloom filters of several row groups in one call. The BLOOM_FILTER tier runs last, when the other tiers
+     * have settled which row groups need it.
+     */
+    @FunctionalInterface
+    public interface BloomReadAhead {
+
+        /** Reads nothing ahead. The lookups read each bloom filter on its own. */
+        BloomReadAhead NONE = (rowGroups, _) -> rowGroups.size();
+
+        /**
+         * Reads the bloom filters of {@code columns} for the first row groups of {@code rowGroups}.
+         *
+         * @param rowGroups the ordinals of the row groups left to the tier, in file order; never empty
+         * @param columns the columns probed by the tier
+         * @return the number of row groups covered by the call, at least one. The tier evaluates them before it asks
+         *     for the next ones.
+         */
+        int read(List<Integer> rowGroups, Set<ColumnPath> columns);
+    }
+
     /** A {@link BloomFilterLookup} that never resolves a column - used as the default when no blooms are wired. */
     public static BloomFilterLookup emptyBloomLookup() {
         return path -> Optional.empty();
@@ -190,14 +211,8 @@ public final class FilterPipeline {
     }
 
     /**
-     * Runs the pipeline.
-     *
-     * @param fileSchema the file's full schema (used for predicate validation and the explain plan)
-     * @param projection projected columns (used only to record the projected schema in the plan)
-     * @param originalPredicate the predicate as the caller wrote it; will be normalized before evaluation
-     * @param rowGroups one {@link RowGroupInputs} per row group in the file, in file order
-     * @param disabledTiers the tiers turned off by the read; each row group reports such a tier as
-     *     {@link PruningDecision.NotApplied}, and the plan lists them
+     * Runs the pipeline without reading bloom filters ahead. Equivalent to {@link #evaluate(ParquetSchema, Projection,
+     * Predicate, List, Set, BloomReadAhead)} with {@link BloomReadAhead#NONE}.
      */
     public static ExplainPlan evaluate(
             ParquetSchema fileSchema,
@@ -205,17 +220,39 @@ public final class FilterPipeline {
             Predicate originalPredicate,
             List<RowGroupInputs> rowGroups,
             Set<Tier> disabledTiers) {
+        return evaluate(fileSchema, projection, originalPredicate, rowGroups, disabledTiers, BloomReadAhead.NONE);
+    }
+
+    /**
+     * Runs the pipeline. The BLOOM_FILTER tier runs after the other tiers have run on each row group.
+     *
+     * @param fileSchema the file's full schema (used for predicate validation and the explain plan)
+     * @param projection projected columns (used only to record the projected schema in the plan)
+     * @param originalPredicate the predicate as the caller wrote it; will be normalized before evaluation
+     * @param rowGroups one {@link RowGroupInputs} per row group in the file, in file order
+     * @param disabledTiers the tiers turned off by the read; each row group reports such a tier as
+     *     {@link PruningDecision.NotApplied}, and the plan lists them
+     * @param bloomReadAhead reads the bloom filters of the row groups left to the BLOOM_FILTER tier
+     */
+    public static ExplainPlan evaluate(
+            ParquetSchema fileSchema,
+            Projection projection,
+            Predicate originalPredicate,
+            List<RowGroupInputs> rowGroups,
+            Set<Tier> disabledTiers,
+            BloomReadAhead bloomReadAhead) {
         Predicate normalized = PredicateNormalizer.normalizeAndValidate(originalPredicate, fileSchema);
         ParquetSchema projectedSchema = projectionOf(fileSchema, projection);
         List<RowGroupPlan> plans = new ArrayList<>(rowGroups.size());
+        for (int i = 0; i < rowGroups.size(); i++) {
+            plans.add(evaluateBeforeBlooms(i, rowGroups.get(i), normalized, disabledTiers));
+        }
+        evaluateBlooms(plans, rowGroups, normalized, disabledTiers, bloomReadAhead);
         long rowsScanned = 0;
         long bytesRead = 0;
         for (int i = 0; i < rowGroups.size(); i++) {
-            RowGroupInputs inputs = rowGroups.get(i);
-            RowGroupPlan plan = evaluateRowGroup(i, inputs, normalized, disabledTiers);
-            plans.add(plan);
-            rowsScanned += survivingRowsForOutcome(plan);
-            bytesRead += projectedBytesForOutcome(plan, inputs);
+            rowsScanned += survivingRowsForOutcome(plans.get(i));
+            bytesRead += projectedBytesForOutcome(plans.get(i), rowGroups.get(i));
         }
         return new ExplainPlan(
                 fileSchema,
@@ -242,7 +279,10 @@ public final class FilterPipeline {
         return inputs.projectedCompressedBytes();
     }
 
-    private static RowGroupPlan evaluateRowGroup(
+    /**
+     * The plan of a row group after the tiers before BLOOM_FILTER. That tier is left to run on a FULL or PARTIAL one.
+     */
+    private static RowGroupPlan evaluateBeforeBlooms(
             int index, RowGroupInputs inputs, Predicate normalized, Set<Tier> disabledTiers) {
         if (inputs.rowCount() == 0L) {
             return withoutRows(index);
@@ -291,16 +331,59 @@ public final class FilterPipeline {
             surviving = Optional.of(n.ranges());
         }
 
-        PruningDecision bloomDecision = decide(
-                Tier.BLOOM_FILTER, disabledTiers, () -> BloomFilterEvaluator.evaluate(normalized, inputs.blooms()));
-        tierDecisions.add(bloomDecision);
-        if (bloomDecision instanceof PruningDecision.Eliminated) {
-            return new RowGroupPlan(
-                    index, inputs.rowCount(), tierDecisions, RowGroupOutcome.ELIMINATED, surviving, Optional.empty());
-        }
-
         RowGroupOutcome outcome = surviving.isPresent() ? RowGroupOutcome.PARTIAL : RowGroupOutcome.FULL;
         return new RowGroupPlan(index, inputs.rowCount(), tierDecisions, outcome, surviving, Optional.empty());
+    }
+
+    /**
+     * Runs the BLOOM_FILTER tier on the row groups of {@code plans} left undecided, and replaces their plans. The row
+     * groups are known before the first bloom filter is read, and {@code readAhead} reads the filters of several of
+     * them at once.
+     */
+    private static void evaluateBlooms(
+            List<RowGroupPlan> plans,
+            List<RowGroupInputs> rowGroups,
+            Predicate normalized,
+            Set<Tier> disabledTiers,
+            BloomReadAhead readAhead) {
+        boolean disabled = disabledTiers.contains(Tier.BLOOM_FILTER);
+        Set<ColumnPath> probed = disabled ? Set.of() : BloomFilterEvaluator.probedColumns(normalized);
+        List<Integer> undecided = undecidedRowGroups(plans, normalized);
+        int done = 0;
+        while (done < undecided.size()) {
+            List<Integer> left = undecided.subList(done, undecided.size());
+            int covered = probed.isEmpty() ? left.size() : readAhead.read(left, probed);
+            for (int rowGroup : left.subList(0, covered)) {
+                BloomFilterLookup blooms = rowGroups.get(rowGroup).blooms();
+                PruningDecision decision = decide(
+                        Tier.BLOOM_FILTER, disabledTiers, () -> BloomFilterEvaluator.evaluate(normalized, blooms));
+                plans.set(rowGroup, withBloomDecision(plans.get(rowGroup), decision));
+            }
+            done += covered;
+        }
+    }
+
+    /** The ordinals of the FULL and PARTIAL row groups. The tier does not apply to row-position deletes alone. */
+    private static List<Integer> undecidedRowGroups(List<RowGroupPlan> plans, Predicate normalized) {
+        if (normalized instanceof Predicate.RowIndexExcluded) {
+            return List.of();
+        }
+        List<Integer> undecided = new ArrayList<>();
+        for (RowGroupPlan plan : plans) {
+            if (plan.outcome() == RowGroupOutcome.FULL || plan.outcome() == RowGroupOutcome.PARTIAL) {
+                undecided.add(plan.index());
+            }
+        }
+        return undecided;
+    }
+
+    private static RowGroupPlan withBloomDecision(RowGroupPlan plan, PruningDecision decision) {
+        List<PruningDecision> decisions = new ArrayList<>(plan.tiers());
+        decisions.add(decision);
+        boolean eliminated = decision instanceof PruningDecision.Eliminated;
+        RowGroupOutcome outcome = eliminated ? RowGroupOutcome.ELIMINATED : plan.outcome();
+        return new RowGroupPlan(
+                plan.index(), plan.rowCount(), decisions, outcome, plan.survivingRows(), plan.execution());
     }
 
     /**

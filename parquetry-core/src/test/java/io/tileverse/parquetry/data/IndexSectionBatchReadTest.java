@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
@@ -226,6 +227,73 @@ class IndexSectionBatchReadTest {
     }
 
     @Test
+    void bloomFiltersOfRowGroupsAreOneCall() throws Exception {
+        try (BloomFixture fixture = openBloomFile(1_000L)) {
+            int covered = RowGroupChunks.warmBloomFilters(fixture.rowGroups(), Set.of(A, B));
+
+            assertThat(covered).isEqualTo(2);
+            assertThat(fixture.source().sourceCalls())
+                    .as("the filters of two columns in two row groups are one call")
+                    .isEqualTo(1);
+            for (RowGroupChunks rowGroup : fixture.rowGroups()) {
+                assertThat(rowGroup.bloom(A)).isPresent();
+                assertThat(rowGroup.bloom(B)).isPresent();
+            }
+            assertThat(fixture.source().sourceCalls()).isEqualTo(1);
+            FetchStats stats = fixture.accumulator().snapshot();
+            assertThat(stats.requestCount()).isEqualTo(4);
+            assertThat(stats.fetchCount()).isEqualTo(1);
+            assertThat(stats.bloomFilterBytes()).isEqualTo(stats.bytesTransferred());
+        }
+    }
+
+    // 4.5 million distinct values take a filter of more than 5 MB. Two of them exceed the 8 MiB of one call.
+    @Test
+    void largeBloomFiltersAreReadApart() throws Exception {
+        try (BloomFixture fixture = openBloomFile(4_500_000L)) {
+            List<RowGroupChunks> rowGroups = fixture.rowGroups();
+
+            assertThat(RowGroupChunks.warmBloomFilters(rowGroups, Set.of(A))).isEqualTo(1);
+            assertThat(rowGroups.get(0).bloom(A)).isPresent();
+            assertThat(fixture.source().sourceCalls()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void loadedBloomFilterIsNotWarmed() throws Exception {
+        try (BloomFixture fixture = openBloomFile(1_000L)) {
+            RowGroupChunks first = fixture.rowGroups().get(0);
+            assertThat(first.bloom(A)).isPresent();
+
+            RowGroupChunks.warmBloomFilters(fixture.rowGroups(), Set.of(A, B));
+
+            assertThat(fixture.accumulator().snapshot().requestCount())
+                    .as("the filter of A, then the three others")
+                    .isEqualTo(4);
+        }
+    }
+
+    // The bounds of both row groups include 7, and no row holds it: the bloom filters alone rule them out.
+    @Test
+    void filteredReadAsksOnceForBlooms() throws Exception {
+        Path file = writeBloomFile(1_000L);
+        ReadOptions options =
+                ReadOptions.DEFAULTS.toBuilder().useColumnIndexFilter(false).build();
+        try (RecordingByteRangeSource source = new RecordingByteRangeSource(ByteRangeSource.ofFile(file))) {
+            ParquetFileReader reader = ParquetFileReader.open(source, serialRuntime(), Optional.empty());
+            source.reset();
+
+            long matched;
+            try (Stream<ParquetRecord> rows = reader.read(col("a").eq(7L), Projection.ALL, options)) {
+                matched = rows.count();
+            }
+
+            assertThat(matched).isZero();
+            assertThat(source.sourceCalls()).isEqualTo(1);
+        }
+    }
+
+    @Test
     void aHeldSectionOfAnotherLengthIsReadAgainRatherThanDecodedInPlace() throws Exception {
         Path file = writeThreeColumnFile();
         try (RecordingByteRangeSource source = new RecordingByteRangeSource(ByteRangeSource.ofFile(file))) {
@@ -295,6 +363,60 @@ class IndexSectionBatchReadTest {
         public void close() {
             source.close();
         }
+    }
+
+    /** One opened file with bloom filters, and the views over its two row groups, which share one loader. */
+    private record BloomFixture(
+            RecordingByteRangeSource source, FetchAccumulator accumulator, List<RowGroupChunks> rowGroups)
+            implements AutoCloseable {
+
+        @Override
+        public void close() {
+            source.close();
+        }
+    }
+
+    private BloomFixture openBloomFile(long distinctValues) throws Exception {
+        Path file = writeBloomFile(distinctValues);
+        ParquetSchema schema = threeColumnSchema();
+        RecordingByteRangeSource source = new RecordingByteRangeSource(ByteRangeSource.ofFile(file));
+        LeafIndex leaves = LeafIndex.of(schema);
+        CompactFooter footer = CompactFooter.encode(ParquetFormat.readFooter(source), leaves);
+        FetchAccumulator accumulator = FetchAccumulator.active();
+        IndexSectionLoader loader = new FooterIndexSectionLoader(source, accumulator, 0L);
+        List<RowGroupChunks> rowGroups = new ArrayList<>();
+        for (int rowGroup = 0; rowGroup < 2; rowGroup++) {
+            rowGroups.add(RowGroupChunks.of(footer, rowGroup, leaves, schema, loader, LearnedPageIndexes.NONE));
+        }
+        source.reset();
+        return new BloomFixture(source, accumulator, rowGroups);
+    }
+
+    /** Two row groups of four rows with bloom filters on a and b. Column a holds 0, 4, 8, 12, then 2, 6, 10, 14. */
+    private Path writeBloomFile(long distinctValues) throws Exception {
+        Path file = tempDir.resolve("bloom-filters.parquet");
+        ParquetSchema schema = threeColumnSchema();
+        WriteOptions.BloomFilterConfig bloomFilter = new WriteOptions.BloomFilterConfig(0.01, distinctValues);
+        WriteOptions options = WriteOptions.builder()
+                .tempDir(tempDir)
+                .rowGroupSize(WriteOptions.RowGroupSize.rows(4))
+                .bloomFilter("a", bloomFilter)
+                .bloomFilter("b", bloomFilter)
+                .build();
+        try (ParquetFileWriter writer = ParquetFileWriter.create(Files.newOutputStream(file), schema, options)) {
+            writer.writeBatch(WriteFixtures.batch(schema, everyFourthFrom(0L)));
+            writer.writeBatch(WriteFixtures.batch(schema, everyFourthFrom(2L)));
+        }
+        return file;
+    }
+
+    private static List<Map<ColumnPath, Object>> everyFourthFrom(long first) {
+        List<Map<ColumnPath, Object>> rows = new ArrayList<>();
+        for (long i = 0; i < 4; i++) {
+            long value = first + i * 4;
+            rows.add(Map.of(A, value, B, value * 10, C, value * 100));
+        }
+        return rows;
     }
 
     private Fixture openThreeColumnFile() throws Exception {

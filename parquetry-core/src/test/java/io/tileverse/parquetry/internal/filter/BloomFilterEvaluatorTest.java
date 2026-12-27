@@ -32,6 +32,7 @@ import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 
+import io.tileverse.parquetry.filter.MatchAction;
 import io.tileverse.parquetry.filter.Pred;
 import io.tileverse.parquetry.filter.Predicate;
 import io.tileverse.parquetry.filter.Value;
@@ -113,6 +114,19 @@ class BloomFilterEvaluatorTest {
         FilterPipeline.BloomFilterLookup blooms = single("status", PrimitiveKind.INT32, bloomOver(h));
         Predicate p = col("status").inInts(1, 2, 3);
         assertThat(BloomFilterEvaluator.evaluate(p, blooms)).isInstanceOf(PruningDecision.Inconclusive.class);
+    }
+
+    // Set membership says nothing about a range, or about a condition holding for ALL the values of a list.
+    @Test
+    void probesEqualitiesAndLists() {
+        Predicate anyKey = new Predicate.Quantified(MatchAction.ANY, col("key").eq("highway"));
+        Predicate allValues =
+                new Predicate.Quantified(MatchAction.ALL, col("value").eq("primary"));
+        Predicate either = col("status").inInts(1, 2).or(col("year").eq(2020));
+        Predicate p = Pred.and(either, col("depth").gt(3), anyKey, allValues);
+
+        assertThat(BloomFilterEvaluator.probedColumns(p))
+                .containsExactlyInAnyOrder(ColumnPath.of("status"), ColumnPath.of("year"), ColumnPath.of("key"));
     }
 
     @Test

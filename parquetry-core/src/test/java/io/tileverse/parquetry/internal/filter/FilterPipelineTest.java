@@ -20,12 +20,14 @@ import static io.tileverse.parquetry.format.ParquetLayouts.INT32;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.lang.foreign.MemorySegment;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
@@ -38,6 +40,7 @@ import io.tileverse.parquetry.filter.Projection;
 import io.tileverse.parquetry.filter.explain.ExplainPlan;
 import io.tileverse.parquetry.filter.explain.RowGroupOutcome;
 import io.tileverse.parquetry.filter.explain.RowGroupPlan;
+import io.tileverse.parquetry.filter.explain.Tier;
 import io.tileverse.parquetry.schema.ColumnPath;
 import io.tileverse.parquetry.schema.ParquetSchema;
 import io.tileverse.parquetry.schema.PrimitiveKind;
@@ -131,6 +134,66 @@ class FilterPipelineTest {
         assertThat(plan.rowGroups().get(1).outcome()).isIn(RowGroupOutcome.PARTIAL, RowGroupOutcome.FULL);
         assertThat(plan.rowGroups().get(2).outcome()).isEqualTo(RowGroupOutcome.ELIMINATED);
         assertThat(plan.estimatedRowsScanned()).isEqualTo(1000);
+    }
+
+    // The statistics rule out the first row group: its bloom filters are not asked for.
+    @Test
+    void bloomsAreReadForUndecidedGroups() {
+        List<List<Integer>> asked = new ArrayList<>();
+        FilterPipeline.BloomReadAhead readAhead = (rowGroups, columns) -> {
+            assertThat(columns).containsExactly(ColumnPath.of("year"));
+            asked.add(List.copyOf(rowGroups));
+            return rowGroups.size();
+        };
+
+        ExplainPlan plan = evaluateReadingAhead(col("year").eq(2020), Set.of(), readAhead);
+
+        assertThat(asked).containsExactly(List.of(1, 2));
+        assertThat(plan.rowGroups().get(0).tiers()).hasSize(1);
+        assertThat(plan.rowGroups().get(1).tiers()).hasSize(4);
+        assertThat(plan.rowGroups().get(2).tiers()).hasSize(4);
+    }
+
+    @Test
+    void bloomsAreAskedForUntilAllCovered() {
+        List<List<Integer>> asked = new ArrayList<>();
+        FilterPipeline.BloomReadAhead oneAtATime = (rowGroups, _) -> {
+            asked.add(List.copyOf(rowGroups));
+            return 1;
+        };
+
+        ExplainPlan plan = evaluateReadingAhead(col("year").eq(2020), Set.of(), oneAtATime);
+
+        assertThat(asked).containsExactly(List.of(1, 2), List.of(2));
+        assertThat(plan.rowGroups().get(2).tiers()).hasSize(4);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("readsWithoutBlooms")
+    void noBloomIsReadAhead(String scenario, Predicate predicate, Set<Tier> disabledTiers) {
+        FilterPipeline.BloomReadAhead refused = (_, _) -> {
+            throw new AssertionError("no bloom filter is needed");
+        };
+
+        ExplainPlan plan = evaluateReadingAhead(predicate, disabledTiers, refused);
+
+        assertThat(plan.rowGroups().get(1).tiers()).hasSize(4);
+    }
+
+    static Stream<Arguments> readsWithoutBlooms() {
+        return Stream.of(
+                Arguments.of("a range", col("year").gt(2020), Set.of()),
+                Arguments.of("the tier turned off", col("year").eq(2020), Set.of(Tier.BLOOM_FILTER)));
+    }
+
+    /** Runs over three row groups. The statistics rule out the first one for 2020, and leave the others undecided. */
+    private static ExplainPlan evaluateReadingAhead(
+            Predicate predicate, Set<Tier> disabledTiers, FilterPipeline.BloomReadAhead readAhead) {
+        List<FilterPipeline.RowGroupInputs> rowGroups = List.of(
+                inputs(1000, statsOf("year", intStats(2010, 2015, 0)), noPageIndex()),
+                inputs(1000, statsOf("year", intStats(2018, 2022, 0)), noPageIndex()),
+                inputs(1000, statsOf("year", intStats(2010, 2030, 0)), noPageIndex()));
+        return FilterPipeline.evaluate(flatSchema(), Projection.ALL, predicate, rowGroups, disabledTiers, readAhead);
     }
 
     @Test

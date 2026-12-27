@@ -124,8 +124,7 @@ public final class BloomFilterReader {
     }
 
     /**
-     * Decodes the bloom-filter chunk from an already-loaded buffer. Useful for tests that synthesize the bytes; the
-     * production path uses {@link #read} above.
+     * Decodes the bloom-filter chunk from an already-loaded buffer, such as one read together with other sections.
      *
      * @param chunk a buffer positioned at the start of the bloom-filter section; the buffer's position advances past
      *     the header and bitset as a side effect

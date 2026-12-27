@@ -51,8 +51,8 @@ import io.tileverse.parquetry.observe.FetchPurpose;
  * refused before a buffer of the declared length is allocated.
  *
  * <p>{@link #prefetch} reads a whole phase's sections in one call and holds their bytes until each is decoded. A batch
- * spanning both kinds of index section keeps its byte tallies split by kind and still counts one call, reporting what
- * the call cost under the first of those kinds.
+ * spanning several kinds of section keeps its byte tallies split by kind and still counts one call, reporting what the
+ * call cost under the first of those kinds.
  *
  * <p>Confined to the read's consumer thread, like the {@code RowGroupChunks} views that drive it.
  */
@@ -88,10 +88,8 @@ final class FooterIndexSectionLoader implements IndexSectionLoader {
     @Override
     public SplitBlockBloomFilter readBloom(long offset, int length) {
         if (length > 0) {
-            requireReadable(FetchPurpose.BLOOM_FILTER, offset, length);
-            SplitBlockBloomFilter filter = BloomFilterReader.read(source, offset, length);
-            accumulator.add(FetchPurpose.BLOOM_FILTER, length);
-            return filter;
+            MemorySegment bytes = sectionBytes(FetchPurpose.BLOOM_FILTER, offset, length);
+            return BloomFilterReader.decode(bytes.asByteBuffer());
         }
         SplitBlockBloomFilter filter = BloomFilterReader.readWithoutLength(source, offset, bytesOutsideColumnChunks());
         accumulator.add(FetchPurpose.BLOOM_FILTER, filter.byteSize());
