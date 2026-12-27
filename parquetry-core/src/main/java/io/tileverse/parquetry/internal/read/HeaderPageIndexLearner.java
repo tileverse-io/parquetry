@@ -95,26 +95,9 @@ public final class HeaderPageIndexLearner implements PageIndexLearner {
             return;
         }
         List<Candidate> learned = candidates.orElseThrow();
-        if (hasLearnedPredicateIndex(survivor) || dropsAPage(learned, survivor)) {
-            keep(survivor, learned);
+        if (dropsAPage(learned, survivor.numRows())) {
+            keep(survivor.index(), learned);
         }
-    }
-
-    /**
-     * Whether an earlier physical stage of this read already learned an index used by the predicate. Such an entry
-     * proves that the predicate stage found page pruning useful. Complete output chunks acquired by a later stage may
-     * therefore keep their own indexes without having the predicate chunk in the same fetch.
-     */
-    private boolean hasLearnedPredicateIndex(RowGroupSurvivor survivor) {
-        RowGroupChunks chunks = survivor.chunks();
-        for (ColumnPath path : Predicate.columns(prunablePart)) {
-            Optional<PrimitiveKind> kind = chunks.primitiveKind(path);
-            if (kind.isPresent()
-                    && sink.get(survivor.index(), chunks.ordinalOf(path)).isPresent()) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**
@@ -182,17 +165,9 @@ public final class HeaderPageIndexLearner implements PageIndexLearner {
      * narrows the rows of the row group and leaves a page of some candidate without a surviving row. A narrowing alone
      * may keep each page, because the rows of a page dropped by one column may survive through another.
      */
-    private boolean dropsAPage(List<Candidate> candidates, RowGroupSurvivor survivor) {
-        // A staged read may already have established the surviving logical rows before it acquires complete output
-        // chunks. Those rows are sufficient to decide whether the newly scanned page locations are useful; requiring
-        // the predicate columns to be present in the same physical acquisition would discard valid output indexes.
-        // The learned metadata still comes exclusively from complete, validated chunks.
-        Optional<RowRanges> surviving = survivor.survivingRows();
-        if (surviving.isPresent()) {
-            return leavesAPageWithoutRows(candidates, surviving.orElseThrow());
-        }
+    private boolean dropsAPage(List<Candidate> candidates, long rowCount) {
         PageIndexLookup lookup = lookupOver(candidates);
-        PruningDecision decision = ColumnIndexEvaluator.evaluate(prunablePart, lookup, survivor.numRows());
+        PruningDecision decision = ColumnIndexEvaluator.evaluate(prunablePart, lookup, rowCount);
         return switch (decision) {
             case PruningDecision.Eliminated _ -> true;
             case PruningDecision.NarrowedTo narrowed -> leavesAPageWithoutRows(candidates, narrowed.ranges());
@@ -223,10 +198,9 @@ public final class HeaderPageIndexLearner implements PageIndexLearner {
     }
 
     /** Hands the entries of row group {@code rowGroup} to the sink. An entry already stored for a chunk stays. */
-    private void keep(RowGroupSurvivor survivor, List<Candidate> candidates) {
+    private void keep(int rowGroup, List<Candidate> candidates) {
         for (Candidate candidate : candidates) {
-            sink.putIfAbsent(survivor.index(), candidate.column(), candidate.pages());
-            survivor.chunks().refreshLearnedPageIndex(candidate.path());
+            sink.putIfAbsent(rowGroup, candidate.column(), candidate.pages());
         }
     }
 

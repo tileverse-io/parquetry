@@ -68,8 +68,6 @@ public final class RowGroupFetcher {
     private final FetchAccumulator accumulator;
     private final PageIndexLearner learner;
     private final ColumnChunkSlicer slicer;
-    private final RetainedRowGroupChunks retainedChunks;
-    private final RetainedRowGroupChunks.Mode retentionMode;
 
     /** @param learner the learner of the read, receiving the row groups fetched whole when it may learn them */
     public RowGroupFetcher(
@@ -80,28 +78,6 @@ public final class RowGroupFetcher {
             @NonNull FetchBufferAllocator mandatoryAllocator,
             @NonNull FetchAccumulator accumulator,
             @NonNull PageIndexLearner learner) {
-        this(
-                source,
-                fileSchema,
-                projectedSchema,
-                pool,
-                mandatoryAllocator,
-                accumulator,
-                learner,
-                null,
-                RetainedRowGroupChunks.Mode.NONE);
-    }
-
-    public RowGroupFetcher(
-            @NonNull ByteRangeSource source,
-            @NonNull ParquetSchema fileSchema,
-            @NonNull ParquetSchema projectedSchema,
-            @NonNull SegmentPool pool,
-            @NonNull FetchBufferAllocator mandatoryAllocator,
-            @NonNull FetchAccumulator accumulator,
-            @NonNull PageIndexLearner learner,
-            RetainedRowGroupChunks retainedChunks,
-            @NonNull RetainedRowGroupChunks.Mode retentionMode) {
         this.source = source;
         this.projectedSchema = projectedSchema;
         this.pool = pool;
@@ -109,8 +85,6 @@ public final class RowGroupFetcher {
         this.accumulator = accumulator;
         this.learner = learner;
         this.slicer = new ColumnChunkSlicer(fileSchema, pool);
-        this.retainedChunks = retainedChunks;
-        this.retentionMode = retentionMode;
     }
 
     /**
@@ -127,13 +101,7 @@ public final class RowGroupFetcher {
         RowGroupChunks chunks = survivor.chunks();
         List<FetchUnit> units = new ArrayList<>();
         Set<ColumnPath> dictionariesLeftOut = new HashSet<>();
-        Set<ColumnPath> retained = retentionMode == RetainedRowGroupChunks.Mode.REUSE && retainedChunks != null
-                ? retainedChunks.available(chunks.rowGroupIndex())
-                : Set.of();
         for (ColumnPath path : projectedSchema.leafColumns()) {
-            if (retained.contains(path)) {
-                continue;
-            }
             ChunkMeta meta = requireFetchableChunk(chunks, path, source.size());
             if (mask.isPresent()) {
                 addUnitsFor(units, dictionariesLeftOut, path, meta, mask.orElseThrow());
@@ -220,16 +188,6 @@ public final class RowGroupFetcher {
      */
     public RowGroupFetch fetch(
             RowGroupSurvivor survivor, FetchPlan plan, BudgetReservation reservation, boolean wantsTimings) {
-        RowGroupFetch retained = retentionMode == RetainedRowGroupChunks.Mode.REUSE && retainedChunks != null
-                ? retainedChunks.take(survivor.index())
-                : null;
-        if (plan.units().isEmpty()) {
-            reservation.release();
-            if (retained == null) {
-                throw new IllegalStateException("an empty fetch plan has no retained chunks");
-            }
-            return retained;
-        }
         long startNanos = wantsTimings ? System.nanoTime() : 0L;
         boolean speculative = reservation != BudgetReservation.NONE;
         Pooled buffer = acquireRangeBuffer(plan.requestedBytes(), speculative);
@@ -238,48 +196,15 @@ public final class RowGroupFetcher {
             readPlacedUnits(unitsReadAtOnce(placed));
             Map<ColumnPath, List<PlacedUnit>> placedByColumn = byColumn(placed);
             Set<ColumnPath> dictionariesLeftOut = settleOnDemandPrefixes(plan, placed, placedByColumn);
-            Set<ColumnPath> retainedPaths = retained == null
-                    ? Set.of()
-                    : retained.columns().stream()
-                            .map(FetchedColumnChunk::path)
-                            .collect(java.util.stream.Collectors.toSet());
-            List<FetchedColumnChunk> columns =
-                    sliceColumns(placedByColumn, survivor.chunks(), dictionariesLeftOut, retainedPaths);
+            List<FetchedColumnChunk> columns = sliceColumns(placedByColumn, survivor.chunks(), dictionariesLeftOut);
             long fetchNanos = wantsTimings ? System.nanoTime() - startNanos : 0L;
-            List<WholeChunk> completeChunks = completeChunks(placed, survivor.chunks());
-            learnFrom(survivor, completeChunks);
-            RowGroupFetch fetched = new RowGroupFetch(List.of(buffer), columns, reservation, fetchNanos);
-            if (retentionMode == RetainedRowGroupChunks.Mode.CAPTURE && retainedChunks != null) {
-                Set<ColumnPath> completePaths =
-                        completeChunks.stream().map(WholeChunk::path).collect(java.util.stream.Collectors.toSet());
-                retainedChunks.capture(survivor.index(), fetched, completePaths);
-            }
-            RowGroupFetch combined = RowGroupFetch.combine(fetched, retained);
-            if (retained == null) {
-                return combined;
-            }
-            Map<ColumnPath, FetchedColumnChunk> byPath = new HashMap<>();
-            combined.columns().forEach(column -> byPath.put(column.path(), column));
-            List<FetchedColumnChunk> ordered =
-                    projectedSchema.leafColumns().stream().map(byPath::get).toList();
-            return combined.reorder(ordered);
+            learnFrom(survivor, plan, placed);
+            return new RowGroupFetch(List.of(buffer), columns, reservation, fetchNanos);
         } catch (RuntimeException e) {
             closeQuietly(buffer);
             reservation.release();
             throw e;
         }
-    }
-
-    /** Physically complete chunks, safe both to retain and to scan for learned page metadata. */
-    private static List<WholeChunk> completeChunks(List<PlacedUnit> placed, RowGroupChunks chunks) {
-        List<WholeChunk> complete = new ArrayList<>();
-        for (PlacedUnit unit : placed) {
-            ChunkMeta meta = requireMeta(chunks, unit.unit().path());
-            if (unit.unit().fileOffset() == meta.chunkStart() && unit.unit().length() == meta.totalCompressedSize()) {
-                complete.add(new WholeChunk(unit.unit().path(), meta, unit.bytes()));
-            }
-        }
-        return complete;
     }
 
     /**
@@ -394,14 +319,10 @@ public final class RowGroupFetcher {
     private List<FetchedColumnChunk> sliceColumns(
             Map<ColumnPath, List<PlacedUnit>> placedByColumn,
             RowGroupChunks chunks,
-            Set<ColumnPath> dictionariesLeftOut,
-            Set<ColumnPath> retainedPaths) {
+            Set<ColumnPath> dictionariesLeftOut) {
         List<ColumnPath> leaves = projectedSchema.leafColumns();
         List<FetchedColumnChunk> columns = new ArrayList<>(leaves.size());
         for (ColumnPath path : leaves) {
-            if (retainedPaths.contains(path)) {
-                continue;
-            }
             List<PlacedUnit> placed = requirePlacedUnits(placedByColumn, path);
             ChunkMeta meta = requireMeta(chunks, path);
             DictionarySource dictionary = dictionarySourceOf(placed, dictionariesLeftOut.contains(path));
@@ -448,12 +369,25 @@ public final class RowGroupFetcher {
         return runs;
     }
 
-    /** Hands physically complete chunks to the learner, independently of whether the logical plan carried a mask. */
-    private void learnFrom(RowGroupSurvivor survivor, List<WholeChunk> completeChunks) {
-        if (completeChunks.isEmpty() || !learner.learns(survivor.index())) {
+    /**
+     * Hands the chunks of {@code survivor} to the learner, when the plan was built without a mask and the learner may
+     * learn the row group. Each unit of such a plan is one chunk, read from its first byte. The fetch reports its time
+     * without this pass.
+     */
+    private void learnFrom(RowGroupSurvivor survivor, FetchPlan plan, List<PlacedUnit> placed) {
+        if (!plan.unmasked() || !learner.learns(survivor.index())) {
             return;
         }
-        learner.learn(survivor, completeChunks);
+        learner.learn(survivor, wholeChunksOf(placed, survivor.chunks()));
+    }
+
+    private static List<WholeChunk> wholeChunksOf(List<PlacedUnit> placed, RowGroupChunks chunks) {
+        List<WholeChunk> wholeChunks = new ArrayList<>(placed.size());
+        for (PlacedUnit placedUnit : placed) {
+            ColumnPath path = placedUnit.unit().path();
+            wholeChunks.add(new WholeChunk(path, requireMeta(chunks, path), placedUnit.bytes()));
+        }
+        return wholeChunks;
     }
 
     private static void closeQuietly(Pooled buffer) {
