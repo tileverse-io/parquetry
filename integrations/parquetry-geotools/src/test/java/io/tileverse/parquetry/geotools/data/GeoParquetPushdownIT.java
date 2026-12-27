@@ -23,6 +23,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.stream.Stream;
 
 import org.geotools.api.data.FeatureReader;
 import org.geotools.api.data.Query;
@@ -34,9 +36,13 @@ import org.geotools.factory.CommonFactoryFinder;
 import org.geotools.geometry.jts.ReferencedEnvelope;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.GeometryFactory;
+import org.locationtech.jts.geom.Point;
 import org.locationtech.jts.geom.Polygon;
 
 import io.tileverse.parquetry.catalog.CatalogOptions;
@@ -210,6 +216,50 @@ class GeoParquetPushdownIT {
             int pushed = count(fs.getReader(new Query("example", intersects)));
             assertThat(pushed).isEqualTo(bruteForceCount(fs, intersects)).isPositive();
         }
+    }
+
+    // GeoTools filters refer to the default geometry by the empty property name.
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("defaultGeometryFilters")
+    void emptyNameIsDefaultGeometry(String name, Function<String, Filter> filter, @TempDir Path dir) throws Exception {
+        try (CatalogDataStore store = store(dir)) {
+            CatalogFeatureSource fs = (CatalogFeatureSource) store.getFeatureSource("example");
+            String geom = fs.getSchema().getGeometryDescriptor().getLocalName();
+            String[] withoutGeometry = {"name"};
+            Query named = new Query("example", filter.apply(geom), withoutGeometry);
+            Query unnamed = new Query("example", filter.apply(""), withoutGeometry);
+
+            int expected = count(fs.getReader(named));
+            int actual = count(fs.getReader(unnamed));
+
+            assertThat(actual).isEqualTo(expected).isPositive();
+        }
+    }
+
+    /** Filters on a geometry property, built from its name. Each matches a feature of the example file. */
+    static Stream<Arguments> defaultGeometryFilters() {
+        GeometryFactory gf = new GeometryFactory();
+        Polygon box = gf.createPolygon(new Coordinate[] {
+            new Coordinate(-20, 0),
+            new Coordinate(60, 0),
+            new Coordinate(60, 40),
+            new Coordinate(-20, 40),
+            new Coordinate(-20, 0)
+        });
+        Point point = gf.createPoint(new Coordinate(-12, 24));
+        Filter someNames = FF.like(FF.property("name"), "*a*");
+        Filter noName = FF.like(FF.property("name"), "Z*");
+        return Stream.of(
+                filterCase("bbox", geom -> FF.bbox(geom, -20, 0, 60, 40, null)),
+                filterCase("intersects", geom -> FF.intersects(FF.property(geom), FF.literal(box))),
+                filterCase("bbox and like", geom -> FF.and(FF.bbox(geom, -20, 0, 60, 40, null), someNames)),
+                filterCase("bbox or like", geom -> FF.or(FF.bbox(geom, -20, 0, 60, 40, null), noName)),
+                filterCase("dwithin with units", geom -> FF.dwithin(FF.property(geom), FF.literal(point), 10, "m")),
+                filterCase("not null", geom -> FF.not(FF.isNull(FF.property(geom)))));
+    }
+
+    private static Arguments filterCase(String name, Function<String, Filter> filter) {
+        return Arguments.of(name, filter);
     }
 
     @Test

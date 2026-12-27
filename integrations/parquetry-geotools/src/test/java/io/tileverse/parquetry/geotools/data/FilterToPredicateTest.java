@@ -1015,4 +1015,22 @@ class FilterToPredicateTest {
         FilterToPredicate t = nestedTranslator(dir);
         assertThatCode(() -> t.translate(ECQL.toFilter("a.b.c = 'z'"))).doesNotThrowAnyException();
     }
+
+    // A name with a blank segment is the path of no column, and GeoTools evaluates the filter.
+    @ParameterizedTest
+    @MethodSource("namesWithABlankSegment")
+    void blankSegmentNameIsResidual(String propertyName, @TempDir Path dir) throws Exception {
+        FilterToPredicate t = nestedTranslator(dir);
+        Filter f = FF.isNull(FF.property(propertyName));
+
+        FilterToPredicate.Result r = t.translate(f);
+
+        assertThat(r.predicate()).isEqualTo((Predicate) Predicate.ALWAYS_TRUE);
+        assertThat(r.residual()).isEqualTo(f);
+    }
+
+    /** The empty name, and names with a leading, doubled or trailing separator around the {@code id} column. */
+    static Stream<String> namesWithABlankSegment() {
+        return Stream.of("", "/", ".id", "id//x", "id.");
+    }
 }

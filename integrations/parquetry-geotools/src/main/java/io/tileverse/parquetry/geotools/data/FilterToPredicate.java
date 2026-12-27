@@ -22,6 +22,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -360,7 +361,10 @@ final class FilterToPredicate {
                 Predicate.geometryFilter(JtsGeometryFilter.dwithin(geom.get(), query.get(), f.getDistance())));
     }
 
-    /** The column path when {@code e} names the default geometry attribute, else empty. */
+    /**
+     * The column path when {@code e} names a geometry attribute, else empty. {@link QueryTranslator} replaces the empty
+     * name of the default geometry with the attribute name before the filter gets here.
+     */
     private Optional<ColumnPath> geometryColumn(Expression e) {
         return property(e).filter(AttributeMapping::geometry).map(AttributeMapping::path);
     }
@@ -611,8 +615,8 @@ final class FilterToPredicate {
         if (schema == null) {
             return Optional.empty();
         }
-        ColumnPath logical = logicalPath(propertyName);
-        Optional<ResolvedColumn> resolved = schema.resolve(logical);
+        Optional<ColumnPath> logical = logicalPath(propertyName);
+        Optional<ResolvedColumn> resolved = logical.flatMap(schema::resolve);
         if (resolved.isEmpty()) {
             return Optional.empty();
         }
@@ -629,9 +633,19 @@ final class FilterToPredicate {
                 .flatMap(node -> ((SchemaNode.Primitive) node).logicalType());
     }
 
-    /** Splits a property name on the ECQL slash form and the dotted programmatic form into a logical column path. */
-    private static ColumnPath logicalPath(String propertyName) {
-        return ColumnPath.of(propertyName.split("[/.]"));
+    /**
+     * Splits a property name on the ECQL slash form and the dotted programmatic form into a logical column path. Empty
+     * when a segment is blank: the empty name, or a name with a leading, doubled or trailing separator, is the path of
+     * no column.
+     */
+    private static Optional<ColumnPath> logicalPath(String propertyName) {
+        // A negative limit keeps the trailing empty segments left by a trailing separator.
+        String[] segments = propertyName.split("[/.]", -1);
+        boolean hasBlankSegment = Arrays.stream(segments).anyMatch(String::isBlank);
+        if (hasBlankSegment) {
+            return Optional.empty();
+        }
+        return Optional.of(ColumnPath.of(segments));
     }
 
     private Optional<AttributeMapping> property(Expression e) {
