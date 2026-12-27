@@ -83,8 +83,6 @@ final class BloomFilterEvaluator {
             case Predicate.RowIndexExcluded _ ->
                 new PruningDecision.NotApplied(TIER, "row-position deletes not handled at BLOOM_FILTER tier");
             case Predicate.Quantified(MatchAction match, Predicate leaf) -> evaluateQuantified(match, leaf, blooms);
-            case Predicate.MapValue _ ->
-                new PruningDecision.NotApplied(TIER, "aligned map comparison not handled at BLOOM_FILTER tier");
         };
     }
 

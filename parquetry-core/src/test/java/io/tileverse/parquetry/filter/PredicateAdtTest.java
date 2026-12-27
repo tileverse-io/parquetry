@@ -70,7 +70,6 @@ class PredicateAdtTest {
                     case Predicate.GeometryFilterPredicate _ -> "geometryFilter";
                     case Predicate.RowIndexExcluded _ -> "rowIndexExcluded";
                     case Predicate.Quantified _ -> "quantified";
-                    case Predicate.MapValue _ -> "mapValue";
                 };
         assertThat(description).isEqualTo("eq(year)");
     }
