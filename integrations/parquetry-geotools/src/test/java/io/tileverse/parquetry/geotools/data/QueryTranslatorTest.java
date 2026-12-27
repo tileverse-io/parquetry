@@ -18,10 +18,12 @@ package io.tileverse.parquetry.geotools.data;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.nio.file.Path;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -32,9 +34,13 @@ import org.geotools.api.filter.Filter;
 import org.geotools.api.filter.FilterFactory;
 import org.geotools.factory.CommonFactoryFinder;
 import org.geotools.feature.simple.SimpleFeatureTypeBuilder;
+import org.geotools.filter.text.ecql.ECQL;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.locationtech.jts.geom.Point;
 
+import io.tileverse.parquetry.catalog.FilesetCatalog;
+import io.tileverse.parquetry.dataset.GeoParquetDataset;
 import io.tileverse.parquetry.filter.Bbox;
 import io.tileverse.parquetry.filter.Pred;
 import io.tileverse.parquetry.filter.Predicate;
@@ -135,6 +141,47 @@ class QueryTranslatorTest {
         Predicate.In in = (Predicate.In) t.predicate();
         assertThat(in.col()).isEqualTo(ColumnPath.of("pop"));
         assertThat(in.values()).containsExactlyInAnyOrder(new Value.LongVal(10), new Value.LongVal(20));
+    }
+
+    // An Id filter pushes a predicate and keeps a residual. A disjunction with an Id filter does the same.
+    @Test
+    void orKeepsPredicateOfResidualChild() {
+        Filter idFilter = FF.id(Set.of(FF.featureId("10")));
+        Filter named = FF.equals(FF.property("name"), FF.literal("AR"));
+        Filter either = FF.or(idFilter, named);
+        QueryTranslator.TranslatedQuery t =
+                new QueryTranslator(mappingWithFid("pop")).translate(new Query("t", either));
+        assertThat(t.predicate())
+                .isEqualTo(Pred.or(
+                        new Predicate.In(ColumnPath.of("pop"), List.of(new Value.LongVal(10L))),
+                        Pred.col(ColumnPath.of("name")).eq("AR")));
+        assertThat(t.postFilter()).isEqualTo(either);
+    }
+
+    // The splitter must let the function through, or the translator never sees it.
+    @Test
+    void mapGetReachesThePredicate(@TempDir Path dir) throws Exception {
+        QueryTranslator translator = new QueryTranslator(nestedMapping(dir));
+        Filter tagged = ECQL.toFilter("mapGet(tags, 'highway') = 'motorway'");
+        Filter filter = FF.and(FF.bbox("geometry", 0, 0, 10, 10, null), tagged);
+
+        QueryTranslator.TranslatedQuery t = translator.translate(new Query("nested", filter, new String[] {"id"}));
+
+        Set<ColumnPath> filterColumns = Set.of(
+                ColumnPath.of("geometry"),
+                ColumnPath.of("tags", "key_value", "key"),
+                ColumnPath.of("tags", "key_value", "value"));
+        assertThat(Predicate.columns(t.predicate())).isEqualTo(filterColumns);
+        assertThat(t.postFilter()).isEqualTo(tagged);
+    }
+
+    private static Mapping nestedMapping(Path dir) throws Exception {
+        Path file = dir.resolve("nested.parquet");
+        NestedFixtures.writeSample(file);
+        try (FilesetCatalog catalog = NestedFixtures.openCatalog(file)) {
+            GeoParquetDataset dataset = (GeoParquetDataset) catalog.dataset("nested");
+            return FeatureTypeMapper.map("nested", null, dataset.schema(), dataset.geoMetadata(), null, Map.of());
+        }
     }
 
     @Test

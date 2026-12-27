@@ -48,6 +48,7 @@ import org.geotools.api.filter.PropertyIsLessThanOrEqualTo;
 import org.geotools.api.filter.PropertyIsNotEqualTo;
 import org.geotools.api.filter.PropertyIsNull;
 import org.geotools.api.filter.expression.Expression;
+import org.geotools.api.filter.expression.Function;
 import org.geotools.api.filter.expression.Literal;
 import org.geotools.api.filter.expression.PropertyName;
 import org.geotools.api.filter.identity.Identifier;
@@ -55,6 +56,7 @@ import org.geotools.api.filter.spatial.BinarySpatialOperator;
 import org.geotools.api.filter.temporal.BinaryTemporalOperator;
 import org.geotools.api.geometry.BoundingBox;
 import org.geotools.api.referencing.crs.CoordinateReferenceSystem;
+import org.geotools.data.nested.NestedType.MapType;
 import org.geotools.factory.CommonFactoryFinder;
 import org.geotools.referencing.CRS;
 import org.geotools.util.Converters;
@@ -121,11 +123,17 @@ final class FilterToPredicate {
             case Or or -> or(or);
             case Not not -> not(not);
             case Id id -> idFilter(id);
-            default ->
-                leaf(filter)
-                        .map(predicate -> new Result(predicate, Filter.INCLUDE))
-                        .orElseGet(() -> new Result(Predicate.ALWAYS_TRUE, filter));
+            default -> comparisonFilter(filter);
         };
+    }
+
+    private Result comparisonFilter(Filter filter) {
+        Optional<Predicate> exact = leaf(filter);
+        if (exact.isPresent()) {
+            return new Result(exact.orElseThrow(), Filter.INCLUDE);
+        }
+        Predicate necessary = mapLookupCondition(filter).orElse(Predicate.ALWAYS_TRUE);
+        return new Result(necessary, filter);
     }
 
     /**
@@ -232,20 +240,32 @@ final class FilterToPredicate {
         return Pred.and(pushed.toArray(Predicate[]::new));
     }
 
+    /**
+     * Pushes the disjunction of the children's predicates. A row accepted by the filter is accepted by one of its
+     * children, and it satisfies the predicate of that child. The whole filter becomes the residual when one child has
+     * a residual, because the residual of a child applies to the rows of that child alone.
+     */
     private Result or(Or or) {
         List<Predicate> pushed = new ArrayList<>();
+        Filter residual = Filter.INCLUDE;
         for (Filter child : or.getChildren()) {
             Result childResult = translate(child);
             if (childResult.residual() != Filter.INCLUDE) {
-                // A disjunction cannot be split into a necessary condition; keep the whole Or as the residual.
-                return new Result(Predicate.ALWAYS_TRUE, or);
+                if (childResult.predicate() == Predicate.ALWAYS_TRUE) {
+                    return new Result(Predicate.ALWAYS_TRUE, or);
+                }
+                residual = or;
             }
             pushed.add(childResult.predicate());
         }
-        return new Result(Pred.or(pushed.toArray(Predicate[]::new)), Filter.INCLUDE);
+        return new Result(Pred.or(pushed.toArray(Predicate[]::new)), residual);
     }
 
     private Result not(Not not) {
+        Optional<Predicate> keyPresent = mapKeyPresent(not);
+        if (keyPresent.isPresent()) {
+            return new Result(keyPresent.orElseThrow(), not);
+        }
         Result inner = translate(not.getFilter());
         if (inner.residual() != Filter.INCLUDE) {
             return new Result(Predicate.ALWAYS_TRUE, not);
@@ -309,6 +329,70 @@ final class FilterToPredicate {
     private Optional<Predicate> isNull(PropertyIsNull f) {
         return leafColumn(f.getExpression())
                 .map(column -> column.quantify(Pred.col(column.path()).isNull(), f));
+    }
+
+    /**
+     * The condition met by the rows accepted by a comparison of {@code mapGet(attribute, 'key')} with a literal, or
+     * empty for any other filter. A row without the key reads as null, and a null passes no comparison except the
+     * inequality. The filter is always the residual of the condition; see {@link MapLookup}.
+     */
+    private Optional<Predicate> mapLookupCondition(Filter filter) {
+        return switch (filter) {
+            // The rows without the key pass the inequality.
+            case PropertyIsNotEqualTo _ -> Optional.empty();
+            case BinaryComparisonOperator f -> mapComparison(f);
+            case PropertyIsBetween f -> mapLookup(f.getExpression()).map(MapLookup::hasKey);
+            default -> Optional.empty();
+        };
+    }
+
+    private Optional<Predicate> mapComparison(BinaryComparisonOperator f) {
+        Optional<MapLookup> lookup = mapLookup(f.getExpression1());
+        // Two nulls are equal in GeoTools: a comparison with a null literal accepts the rows without the key.
+        Optional<Object> value = literal(f.getExpression2());
+        if (lookup.isEmpty() || value.isEmpty()) {
+            return Optional.empty();
+        }
+        MapLookup map = lookup.orElseThrow();
+        // GeoTools converts a literal of another type before comparing it: the text "02" equals the number 2.
+        boolean sameText = f instanceof PropertyIsEqualTo && f.isMatchingCase();
+        if (sameText && value.orElseThrow() instanceof String text) {
+            return Optional.of(map.hasKeyAndValue(text));
+        }
+        return Optional.of(map.hasKey());
+    }
+
+    /** The condition met by the rows accepted by {@code mapGet(attribute, 'key') IS NOT NULL}, or empty for others. */
+    private Optional<Predicate> mapKeyPresent(Not not) {
+        if (not.getFilter() instanceof PropertyIsNull isNull) {
+            return mapLookup(isNull.getExpression()).map(MapLookup::hasKey);
+        }
+        return Optional.empty();
+    }
+
+    /** The lookup written by {@code e}, or empty unless it reads a literal key of a map attribute with string keys. */
+    private Optional<MapLookup> mapLookup(Expression e) {
+        if (!(e instanceof Function function) || !MapLookup.FUNCTION_NAME.equals(function.getName())) {
+            return Optional.empty();
+        }
+        List<Expression> parameters = function.getParameters();
+        Optional<AttributeMapping> map =
+                property(parameters.get(0)).filter(attribute -> attribute.nestedType() instanceof MapType);
+        Optional<Object> key = literal(parameters.get(1));
+        if (map.isEmpty() || key.isEmpty()) {
+            return Optional.empty();
+        }
+        String mapPath = map.orElseThrow().path().dot();
+        Optional<ColumnPath> keys = stringLeaf(mapPath + ".key");
+        Optional<ColumnPath> values = stringLeaf(mapPath + ".value");
+        String keyText = Converters.convert(key.orElseThrow(), String.class);
+        return keys.map(column -> new MapLookup(column, values, keyText));
+    }
+
+    private Optional<ColumnPath> stringLeaf(String nestedPath) {
+        return resolveNestedLeaf(nestedPath)
+                .filter(leaf -> leaf.binding() == String.class)
+                .map(Leaf::path);
     }
 
     /**

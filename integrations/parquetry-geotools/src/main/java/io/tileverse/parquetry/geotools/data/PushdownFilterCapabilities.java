@@ -51,7 +51,8 @@ import org.geotools.filter.Capabilities;
  * leaf is a pre-filter candidate when its operator appears here. The split is intentionally conservative. Advertising
  * an operator does not promise an exact translation; {@link FilterToPredicate} runs afterward and pushes back to the
  * residual anything it cannot express (an unbound property, a non-literal operand, a mismatched binding). Operators
- * that parquetry never pushes - {@code PropertyIsLike}, functions, {@code In} - are deliberately omitted here.
+ * that parquetry never pushes - {@code PropertyIsLike}, {@code In}, the functions other than {@code mapGet} - are
+ * deliberately omitted here.
  *
  * <p>{@code Id} is advertised so {@link FilterToPredicate} can lower it to an {@code IN} on the feature id column; it
  * still rides the residual for exact membership.
@@ -67,6 +68,8 @@ final class PushdownFilterCapabilities {
         capabilities.addType(PropertyIsBetween.class);
         capabilities.addType(PropertyIsNull.class);
         capabilities.addType(Id.class);
+        // The splitter looks a function up by its name, and ignores the functions declared by type.
+        capabilities.addName(MapLookup.FUNCTION_NAME, "map", "key");
         addSpatialOperators(capabilities);
         addTemporalOperators(capabilities);
         return capabilities;
