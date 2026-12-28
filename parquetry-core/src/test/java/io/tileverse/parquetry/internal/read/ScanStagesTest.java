@@ -287,6 +287,32 @@ class ScanStagesTest {
         assertThat(stages.getLast().schema()).isEqualTo(SCHEMA.project(Set.of(HEIGHT, NAME)));
     }
 
+    @Test
+    void fetchTestsAllButTheGeometry() {
+        Optional<ScanStages> tested = testedOnFetch(Pred.and(IN_BOX, NAMED, TAGGED));
+
+        assertThat(tested.orElseThrow().stages()).extracting(Stage::predicate).containsExactly(TAGGED, NAMED);
+    }
+
+    @Test
+    void fetchTestsALoneGeometry() {
+        Optional<ScanStages> tested = testedOnFetch(IN_BOX);
+
+        assertThat(tested.orElseThrow().stages()).extracting(Stage::predicate).containsExactly(IN_BOX);
+    }
+
+    @Test
+    void fetchTestsNoRowPosition() {
+        Optional<ScanStages> tested = testedOnFetch(Pred.and(UNDELETED, TALL));
+
+        assertThat(tested.orElseThrow().stages()).extracting(Stage::predicate).containsExactly(TALL);
+        assertThat(testedOnFetch(UNDELETED)).isEmpty();
+    }
+
+    private static Optional<ScanStages> testedOnFetch(Predicate predicate) {
+        return new ScanStages(stagesOf(predicate)).testedOnFetch(SCHEMA);
+    }
+
     private static List<Stage> stagesOf(Predicate predicate) {
         return ScanStages.of(predicate, physicalLeaves(predicate), SCHEMA).stages();
     }

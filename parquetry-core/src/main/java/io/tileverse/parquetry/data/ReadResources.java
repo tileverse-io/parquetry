@@ -23,6 +23,7 @@ import java.util.concurrent.Executors;
 
 import io.tileverse.parquetry.internal.read.BatchForm;
 import io.tileverse.parquetry.internal.read.DecodeBufferAllocator;
+import io.tileverse.parquetry.internal.read.EarlyRowTest;
 import io.tileverse.parquetry.internal.read.FetchBufferAllocator;
 import io.tileverse.parquetry.internal.read.FetchSpillStore;
 import io.tileverse.parquetry.internal.read.MaskedScan;
@@ -84,10 +85,12 @@ final class ReadResources {
             Optional<RowGroupPlanner> planner,
             PageIndexLearner learner) {
         RowGroupPlans plans = newPlans(survivors, projectedSchema, decodeMasks, options, planner);
-        RowGroupPrefetcher prefetcher =
-                newPrefetcher(survivors, plans, projectedSchema, accumulator, observation.wantsTimings(), learner);
-        List<Boolean> recordEvalRequired = recordEvalFlagsFor(survivors);
         DecodeBufferAllocator decodeBufferAllocator = newDecodeBufferAllocator();
+        Optional<EarlyRowTest> earlyRowTest =
+                maskedScan.flatMap(scan -> EarlyRowTest.of(scan, fileSchema, decodeBufferAllocator));
+        RowGroupPrefetcher prefetcher = newPrefetcher(
+                survivors, plans, projectedSchema, accumulator, observation.wantsTimings(), learner, earlyRowTest);
+        List<Boolean> recordEvalRequired = recordEvalFlagsFor(survivors);
         return new ParallelDecodeCoordinator(
                 prefetcher,
                 runtime.computeExecutor(),
@@ -145,7 +148,7 @@ final class ReadResources {
      * Builds the fetcher and the prefetch pipeline for one read. The prefetcher owns a fresh per-read virtual-thread
      * executor; closing the returned stream cascades to {@link RowGroupPrefetcher#close()}, which shuts the executor
      * down. No executor outlives the read. The fetcher hands the row groups fetched whole to {@code learner}, when it
-     * may learn them.
+     * may learn them, and tests the filter columns of a row group with {@code earlyRowTest} before it reads the others.
      */
     private RowGroupPrefetcher newPrefetcher(
             List<RowGroupSurvivor> survivors,
@@ -153,12 +156,20 @@ final class ReadResources {
             ParquetSchema projectedSchema,
             FetchAccumulator accumulator,
             boolean wantsTimings,
-            PageIndexLearner learner) {
+            PageIndexLearner learner,
+            Optional<EarlyRowTest> earlyRowTest) {
         FetchSpillStore spillStore = new FetchSpillStore(runtime.spillDir(), runtime.diskBudget());
         FetchBufferAllocator mandatoryAllocator = new FetchBufferAllocator(
                 runtime.segmentPool(), runtime.fetchBudget(), spillStore, runtime.mandatoryBufferWait());
         RowGroupFetcher fetcher = new RowGroupFetcher(
-                source, fileSchema, projectedSchema, runtime.segmentPool(), mandatoryAllocator, accumulator, learner);
+                source,
+                fileSchema,
+                projectedSchema,
+                runtime.segmentPool(),
+                mandatoryAllocator,
+                accumulator,
+                learner,
+                earlyRowTest);
         ExecutorService executor = Executors.newThreadPerTaskExecutor(
                 Thread.ofVirtual().name("parquetry-fetch-", 0).factory());
         try {

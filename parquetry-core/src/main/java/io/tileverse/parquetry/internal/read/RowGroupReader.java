@@ -20,9 +20,11 @@ import io.tileverse.parquetry.columnar.ParquetRecordBatch;
 /**
  * Decodes the batches of one row group on the calling thread. A {@link BatchRowGroupReader} decodes the projected
  * columns over the rows to read. A {@link MaskedScanRowGroupReader} evaluates the predicate per window and decodes the
- * output columns of the surviving rows only.
+ * output columns of the surviving rows only. A {@link RejectedRowGroupReader} stands for a row group found without a
+ * passing row by its fetch.
  */
-sealed interface RowGroupReader extends AutoCloseable permits BatchRowGroupReader, MaskedScanRowGroupReader {
+sealed interface RowGroupReader extends AutoCloseable
+        permits BatchRowGroupReader, MaskedScanRowGroupReader, RejectedRowGroupReader {
 
     /** True while more batches remain. */
     boolean hasMore();

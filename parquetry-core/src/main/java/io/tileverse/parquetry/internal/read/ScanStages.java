@@ -18,6 +18,7 @@ package io.tileverse.parquetry.internal.read;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.SequencedMap;
 import java.util.Set;
 import java.util.TreeMap;
@@ -91,6 +92,34 @@ public record ScanStages(@NonNull List<Stage> stages) {
             return new ScanStages(List.of(whole));
         }
         return new ScanStages(stagesOf(conditionsByStage, filterLeaves, fileSchema));
+    }
+
+    /**
+     * The stages tested by a fetch on a row group before it reads the other columns, or empty when no condition
+     * qualifies. A row failing these stages fails the scan. A row passing them may fail a condition left out.
+     *
+     * <p>The geometry tests are left out, because the geometry is usually the largest column of a row group. A scan
+     * with no other condition tests them. A condition reading a row position is left out too, because a fetch has no
+     * row positions.
+     */
+    Optional<ScanStages> testedOnFetch(ParquetSchema fileSchema) {
+        Set<ColumnPath> scanLeaves = new HashSet<>();
+        List<Predicate> ofGeometry = new ArrayList<>();
+        List<Predicate> ofOtherColumns = new ArrayList<>();
+        for (Stage stage : stages) {
+            scanLeaves.addAll(stage.leaves());
+            for (Predicate condition : conditionsOf(stage.predicate())) {
+                if (!readsRowPosition(condition)) {
+                    List<Predicate> kind = isGeometryTest(condition) ? ofGeometry : ofOtherColumns;
+                    kind.add(condition);
+                }
+            }
+        }
+        List<Predicate> tested = ofOtherColumns.isEmpty() ? ofGeometry : ofOtherColumns;
+        if (tested.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(of(predicateOf(tested), leavesOf(tested, scanLeaves), fileSchema));
     }
 
     private static List<List<Predicate>> splitConditions(

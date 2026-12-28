@@ -16,6 +16,7 @@
 package io.tileverse.parquetry.internal.read;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 import io.tileverse.parquetry.schema.ColumnPath;
@@ -29,24 +30,34 @@ import lombok.NonNull;
  * data-page ordinal order.
  *
  * @param units the ranges to read, ordered by file offset
- * @param unmasked whether the plan was built without a mask. Such a plan reads each chunk whole, in one unit. A plan
- *     built with a mask is not unmasked, even when each of its units is a whole chunk.
+ * @param mask the mask narrowing the plan, or empty for a plan reading each chunk whole, in one unit. A plan built with
+ *     a mask keeps it, even when each of its units is a whole chunk.
  * @param dictionariesLeftOut the narrowed columns with a dictionary used by no fetched page. The plan holds no unit for
  *     such a dictionary.
+ * @param testedFirst the columns read and tested before the others, or empty when the fetch reads all the columns at
+ *     once. The units of the other columns are read only when a row passes the {@link EarlyRowTest} of the read.
  */
 public record FetchPlan(
         @NonNull List<FetchUnit> units,
-        boolean unmasked,
-        @NonNull Set<ColumnPath> dictionariesLeftOut) {
+        @NonNull Optional<RowMask> mask,
+        @NonNull Set<ColumnPath> dictionariesLeftOut,
+        @NonNull Set<ColumnPath> testedFirst) {
 
     public FetchPlan {
         units = List.copyOf(units);
         dictionariesLeftOut = Set.copyOf(dictionariesLeftOut);
+        testedFirst = Set.copyOf(testedFirst);
+    }
+
+    /** Whether the plan was built without a mask and reads each chunk whole. */
+    public boolean unmasked() {
+        return mask.isEmpty();
     }
 
     /**
      * The bytes requested by the plan: the size of the single pooled buffer borrowed by one fetch. A unit read on
-     * demand counts too, because its room in that buffer is what lets the fetch read it without asking for memory.
+     * demand counts too, and the units read after a test. Their room in that buffer is what lets the fetch read them
+     * without asking for memory.
      */
     public long requestedBytes() {
         long total = 0;

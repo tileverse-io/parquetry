@@ -48,6 +48,10 @@ import lombok.NonNull;
  * validation of {@link PageIndex#learned}. The prunable part of the predicate is evaluated on the entries last. They
  * are kept when it eliminates the row group, or when it leaves a page of some chunk without a surviving row.
  *
+ * <p>A fetch leaving a row group after a test of its filter columns hands over these columns alone. Their entries give
+ * no mask to a later read, but they can eliminate the row group from it. The learner completes the entries when a later
+ * read fetches the row group whole.
+ *
  * <p>Fetch threads call {@link #learn}, several at once for the prefetched row groups of a read. The learner holds no
  * mutable state. It reads the schema and the footer through the chunk view of a row group, and nothing memoized by that
  * view. The entries are keyed by the leaf ordinals of the chunk view, as the lookups of later reads are.
