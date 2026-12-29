@@ -251,8 +251,9 @@ DECIMAL leaf requires both.
   `AND` / `OR` / `NOT` on every scalar binding: numbers, strings, booleans,
   uuids (equality), `BigDecimal`, `LocalDate`, `Instant`, `LocalDateTime`,
   `LocalTime`, and `byte[]` (equality). A temporal literal finer than the
-  column's unit and anything not pushable (`LIKE`, functions other than
-  `mapGet`) become the residual filter. An equality on a `byte[]` attribute pushes as a comparison
+  column's unit, a text comparison ignoring the case (`matchCase="false"`), and
+  anything not pushable (`LIKE`, functions other than `mapGet`) become the
+  residual filter. An equality on a `byte[]` attribute pushes as a comparison
   of the bytes' content, where GeoTools' own in-memory evaluation reads an
   array attribute as multi-valued and applies the filter's match action byte
   by byte, matching under the default `ANY` as soon as one byte is shared: a

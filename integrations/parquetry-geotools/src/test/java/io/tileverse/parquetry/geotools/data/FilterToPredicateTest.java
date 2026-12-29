@@ -460,6 +460,9 @@ class FilterToPredicateTest {
                         FF.greater(FF.property("stamp96"), FF.literal(LocalDateTime.of(2024, 6, 15, 12, 30)))),
                 Arguments.of("unparseable date text", FF.equals(FF.property("day"), FF.literal("yesterday"))),
                 Arguments.of("unparseable decimal text", FF.equals(FF.property("amount"), FF.literal("twelve"))),
+                Arguments.of("text equality ignoring case", FF.equal(FF.property("name"), FF.literal("AR"), false)),
+                Arguments.of(
+                        "text inequality ignoring case", FF.notEqual(FF.property("name"), FF.literal("AR"), false)),
                 Arguments.of("binary ordering", FF.less(FF.property("blob"), FF.literal(new byte[] {1}))),
                 Arguments.of("binary from a text literal", FF.equals(FF.property("blob"), FF.literal("010203"))));
     }
@@ -1006,6 +1009,17 @@ class FilterToPredicateTest {
         FilterToPredicate.Result r = t.translate(f);
 
         assertThat(r.predicate()).isEqualTo(hasKey("k1"));
+        assertThat(r.residual()).isEqualTo(f);
+    }
+
+    @Test
+    void nestedIgnoringCaseIsResidual(@TempDir Path dir) throws Exception {
+        FilterToPredicate t = nestedTranslator(dir);
+        Filter f = FF.equal(FF.property("addresses/locality"), FF.literal("nyc"), false);
+
+        FilterToPredicate.Result r = t.translate(f);
+
+        assertThat(r.predicate()).isEqualTo((Predicate) Predicate.ALWAYS_TRUE);
         assertThat(r.residual()).isEqualTo(f);
     }
 

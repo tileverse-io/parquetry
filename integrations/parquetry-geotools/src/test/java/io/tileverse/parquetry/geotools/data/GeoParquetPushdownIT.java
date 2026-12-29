@@ -113,6 +113,21 @@ class GeoParquetPushdownIT {
     }
 
     @Test
+    void textFilterCanIgnoreCase(@TempDir Path dir) throws Exception {
+        try (CatalogDataStore store = store(dir)) {
+            CatalogFeatureSource fs = (CatalogFeatureSource) store.getFeatureSource("example");
+            Filter inAfrica = FF.equal(FF.property("continent"), FF.literal("AFRICA"), false);
+            Filter elsewhere = FF.notEqual(FF.property("continent"), FF.literal("AFRICA"), false);
+
+            int african = count(fs.getReader(new Query("example", inAfrica)));
+            int others = count(fs.getReader(new Query("example", elsewhere)));
+
+            assertThat(african).isEqualTo(bruteForceCount(fs, inAfrica)).isPositive();
+            assertThat(others).isEqualTo(bruteForceCount(fs, elsewhere)).isPositive();
+        }
+    }
+
+    @Test
     void countForPushableFilterMatchesReaderCount(@TempDir Path dir) throws Exception {
         try (CatalogDataStore store = store(dir)) {
             CatalogFeatureSource fs = (CatalogFeatureSource) store.getFeatureSource("example");

@@ -305,7 +305,17 @@ final class FilterToPredicate {
             return Optional.empty();
         }
         Leaf column = leaf.get();
+        if (ignoresCaseOfText(f, column)) {
+            return Optional.empty();
+        }
         return build(column, op, value.get()).map(predicate -> column.quantify(predicate, f));
+    }
+
+    /**
+     * Whether {@code f} takes "ar" and "AR" as equal. A predicate compares the bytes of a text and tells them apart.
+     */
+    private static boolean ignoresCaseOfText(BinaryComparisonOperator f, Leaf column) {
+        return column.binding() == String.class && !f.isMatchingCase();
     }
 
     private Optional<Predicate> between(PropertyIsBetween f) {
