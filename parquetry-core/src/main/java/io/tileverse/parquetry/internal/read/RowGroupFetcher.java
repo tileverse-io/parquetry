@@ -58,6 +58,10 @@ import lombok.NonNull;
  * {@link DictionaryFetch}. A prefix read on demand keeps its room in the buffer, and the fetch checks the headers of
  * the fetched pages of its column. A dictionary-encoded page takes one more read into that room. The fetch never asks
  * for a second fetch buffer.
+ *
+ * <p>A filtered read has an {@link EarlyRowTest}. A fetch of large columns reads the filter columns first and tests
+ * their rows. The other columns keep their room in the buffer, and the fetch reads them when a row passes. When none
+ * does, the fetch releases the buffer and hands out a row group without rows.
  */
 public final class RowGroupFetcher {
 
@@ -67,9 +71,15 @@ public final class RowGroupFetcher {
     private final FetchBufferAllocator mandatoryAllocator;
     private final FetchAccumulator accumulator;
     private final PageIndexLearner learner;
+    private final Optional<EarlyRowTest> earlyRowTest;
     private final ColumnChunkSlicer slicer;
 
-    /** @param learner the learner of the read, receiving the row groups fetched whole when it may learn them */
+    /**
+     * @param learner the learner of the read, receiving the row groups fetched whole when it may learn them
+     * @param earlyRowTest the test made on the filter columns of a row group before its other columns are read, or
+     *     empty for a read without conditions to test
+     */
+    @SuppressWarnings("java:S107") // the collaborators of one read; a parameter object would only relocate the arity
     public RowGroupFetcher(
             @NonNull ByteRangeSource source,
             @NonNull ParquetSchema fileSchema,
@@ -77,13 +87,15 @@ public final class RowGroupFetcher {
             @NonNull SegmentPool pool,
             @NonNull FetchBufferAllocator mandatoryAllocator,
             @NonNull FetchAccumulator accumulator,
-            @NonNull PageIndexLearner learner) {
+            @NonNull PageIndexLearner learner,
+            @NonNull Optional<EarlyRowTest> earlyRowTest) {
         this.source = source;
         this.projectedSchema = projectedSchema;
         this.pool = pool;
         this.mandatoryAllocator = mandatoryAllocator;
         this.accumulator = accumulator;
         this.learner = learner;
+        this.earlyRowTest = earlyRowTest;
         this.slicer = new ColumnChunkSlicer(fileSchema, pool);
     }
 
@@ -109,17 +121,29 @@ public final class RowGroupFetcher {
                 units.add(wholeChunkUnit(path, meta));
             }
         }
-        return orderedPlan(units, mask.isEmpty(), dictionariesLeftOut);
+        return new FetchPlan(inFileOrder(units), mask, dictionariesLeftOut, testedFirst(survivor, units));
     }
 
     /**
      * The units ordered by file offset. That order lets the fetch lay them out back to back in one buffer and keep each
      * column's runs in page order.
      */
-    private static FetchPlan orderedPlan(List<FetchUnit> units, boolean unmasked, Set<ColumnPath> dictionariesLeftOut) {
+    private static List<FetchUnit> inFileOrder(List<FetchUnit> units) {
         List<FetchUnit> ordered = new ArrayList<>(units);
         ordered.sort(Comparator.comparingLong(FetchUnit::fileOffset));
-        return new FetchPlan(ordered, unmasked, dictionariesLeftOut);
+        return ordered;
+    }
+
+    /**
+     * The columns of {@code units} to read and test before the others, or none when the fetch reads them all at once. A
+     * row group with each row proven to match by its statistics has nothing to test.
+     */
+    private Set<ColumnPath> testedFirst(RowGroupSurvivor survivor, List<FetchUnit> units) {
+        if (earlyRowTest.isEmpty() || !survivor.recordEvalRequired()) {
+            return Set.of();
+        }
+        EarlyRowTest test = earlyRowTest.orElseThrow();
+        return test.isWorthIt(units) ? test.leaves() : Set.of();
     }
 
     private FetchUnit wholeChunkUnit(ColumnPath path, ChunkMeta meta) {
@@ -169,8 +193,9 @@ public final class RowGroupFetcher {
 
     /**
      * Reads {@code plan}'s ranges into one pooled buffer and slices each projected column out of it. An on-demand
-     * prefix is read only when a fetched page of its column uses the dictionary. On any failure, returns the buffer and
-     * releases {@code reservation} before propagating.
+     * prefix is read only when a fetched page of its column uses the dictionary. A plan with columns to test first
+     * reads the others only when a row passes the test. On any failure, returns the buffer and releases
+     * {@code reservation} before propagating.
      *
      * <p>A speculative prefetch arrives with a real {@code reservation} that already reserved the plan's span against
      * the {@link FetchBudget}; its buffer comes straight from the {@link SegmentPool} to avoid reserving the same bytes
@@ -193,13 +218,18 @@ public final class RowGroupFetcher {
         Pooled buffer = acquireRangeBuffer(plan.requestedBytes(), speculative);
         try {
             List<PlacedUnit> placed = placeUnits(plan, buffer.segment());
-            readPlacedUnits(unitsReadAtOnce(placed));
-            Map<ColumnPath, List<PlacedUnit>> placedByColumn = byColumn(placed);
-            Set<ColumnPath> dictionariesLeftOut = settleOnDemandPrefixes(plan, placed, placedByColumn);
-            List<FetchedColumnChunk> columns = sliceColumns(placedByColumn, survivor.chunks(), dictionariesLeftOut);
+            FetchedColumns fetched = plan.testedFirst().isEmpty()
+                    ? readAtOnce(survivor, plan, placed)
+                    : readTestedColumnsFirst(survivor, plan, placed);
             long fetchNanos = wantsTimings ? System.nanoTime() - startNanos : 0L;
-            learnFrom(survivor, plan, placed);
-            return new RowGroupFetch(List.of(buffer), columns, reservation, fetchNanos);
+            learnFrom(survivor, plan, fetched.units());
+            RowGroupFetch fetch =
+                    new RowGroupFetch(List.of(buffer), fetched.columns(), reservation, fetchNanos, fetched.rejection());
+            if (fetched.rejection().isPresent()) {
+                // No reader needs the bytes, and the row groups after this one can use the buffer and the budget.
+                fetch.close();
+            }
+            return fetch;
         } catch (RuntimeException e) {
             closeQuietly(buffer);
             reservation.release();
@@ -229,6 +259,80 @@ public final class RowGroupFetcher {
         return placed;
     }
 
+    /** One unit and the view of the fetch buffer holding its bytes. */
+    private record PlacedUnit(FetchUnit unit, MemorySegment bytes) {}
+
+    /**
+     * What a fetch read of one row group.
+     *
+     * @param units the units of the columns read
+     * @param columns the views of the projected columns, in projected-leaf order; none for a rejected row group
+     * @param rejection present when no row passed the test of the filter columns
+     */
+    private record FetchedColumns(
+            List<PlacedUnit> units, List<FetchedColumnChunk> columns, Optional<RejectedRowGroupReader> rejection) {}
+
+    private FetchedColumns readAtOnce(RowGroupSurvivor survivor, FetchPlan plan, List<PlacedUnit> placed) {
+        List<FetchedColumnChunk> columns = readColumns(projectedSchema.leafColumns(), survivor, plan, placed);
+        return new FetchedColumns(placed, columns, Optional.empty());
+    }
+
+    /** Reads the columns named by the plan, tests their rows, and reads the other columns when a row passes. */
+    private FetchedColumns readTestedColumnsFirst(RowGroupSurvivor survivor, FetchPlan plan, List<PlacedUnit> placed) {
+        EarlyRowTest test = earlyRowTest.orElseThrow();
+        List<ColumnPath> testedLeaves = new ArrayList<>();
+        List<ColumnPath> otherLeaves = new ArrayList<>();
+        for (ColumnPath leaf : projectedSchema.leafColumns()) {
+            List<ColumnPath> side = plan.testedFirst().contains(leaf) ? testedLeaves : otherLeaves;
+            side.add(leaf);
+        }
+        List<PlacedUnit> testedUnits = unitsOf(testedLeaves, placed);
+        List<FetchedColumnChunk> tested = readColumns(testedLeaves, survivor, plan, testedUnits);
+        Optional<RejectedRowGroupReader> rejection = test.reject(tested, plan.mask(), survivor.numRows());
+        if (rejection.isPresent()) {
+            return new FetchedColumns(testedUnits, List.of(), rejection);
+        }
+        List<FetchedColumnChunk> others = readColumns(otherLeaves, survivor, plan, unitsOf(otherLeaves, placed));
+        return new FetchedColumns(placed, inProjectedOrder(tested, others), Optional.empty());
+    }
+
+    /** The units of {@code leaves}, in the plan's file order. */
+    private static List<PlacedUnit> unitsOf(List<ColumnPath> leaves, List<PlacedUnit> placed) {
+        Set<ColumnPath> wanted = Set.copyOf(leaves);
+        List<PlacedUnit> units = new ArrayList<>(placed.size());
+        for (PlacedUnit placedUnit : placed) {
+            if (wanted.contains(placedUnit.unit().path())) {
+                units.add(placedUnit);
+            }
+        }
+        return units;
+    }
+
+    private List<FetchedColumnChunk> inProjectedOrder(
+            List<FetchedColumnChunk> tested, List<FetchedColumnChunk> others) {
+        Map<ColumnPath, FetchedColumnChunk> byPath = HashMap.newHashMap(tested.size() + others.size());
+        for (FetchedColumnChunk column : tested) {
+            byPath.put(column.path(), column);
+        }
+        for (FetchedColumnChunk column : others) {
+            byPath.put(column.path(), column);
+        }
+        List<FetchedColumnChunk> ordered = new ArrayList<>(byPath.size());
+        for (ColumnPath leaf : projectedSchema.leafColumns()) {
+            ordered.add(byPath.get(leaf));
+        }
+        return ordered;
+    }
+
+    /** Reads {@code placed}, the units of {@code leaves}, and slices the view of each leaf out of them. */
+    private List<FetchedColumnChunk> readColumns(
+            List<ColumnPath> leaves, RowGroupSurvivor survivor, FetchPlan plan, List<PlacedUnit> placed) {
+        readPlacedUnits(unitsReadAtOnce(placed));
+        Map<ColumnPath, List<PlacedUnit>> placedByColumn = byColumn(placed);
+        Set<ColumnPath> dictionariesLeftOut = settleOnDemandPrefixes(plan, placed, placedByColumn);
+        return sliceColumns(leaves, placedByColumn, survivor.chunks(), dictionariesLeftOut);
+    }
+
     /** The units of the first read. An on-demand prefix stays out. */
     private static List<PlacedUnit> unitsReadAtOnce(List<PlacedUnit> placed) {
         List<PlacedUnit> readAtOnce = new ArrayList<>(placed.size());
@@ -239,9 +343,6 @@ public final class RowGroupFetcher {
         }
         return readAtOnce;
     }
-
-    /** One unit and the view of the fetch buffer holding its bytes. */
-    private record PlacedUnit(FetchUnit unit, MemorySegment bytes) {}
 
     /** Asks for the units of {@code placed} in one call to the byte source, each as its own range. */
     private void readPlacedUnits(List<PlacedUnit> placed) {
@@ -317,10 +418,10 @@ public final class RowGroupFetcher {
     }
 
     private List<FetchedColumnChunk> sliceColumns(
+            List<ColumnPath> leaves,
             Map<ColumnPath, List<PlacedUnit>> placedByColumn,
             RowGroupChunks chunks,
             Set<ColumnPath> dictionariesLeftOut) {
-        List<ColumnPath> leaves = projectedSchema.leafColumns();
         List<FetchedColumnChunk> columns = new ArrayList<>(leaves.size());
         for (ColumnPath path : leaves) {
             List<PlacedUnit> placed = requirePlacedUnits(placedByColumn, path);
@@ -370,9 +471,10 @@ public final class RowGroupFetcher {
     }
 
     /**
-     * Hands the chunks of {@code survivor} to the learner, when the plan was built without a mask and the learner may
-     * learn the row group. Each unit of such a plan is one chunk, read from its first byte. The fetch reports its time
-     * without this pass.
+     * Hands the chunks read from {@code survivor} to the learner, when the plan was built without a mask and the
+     * learner may learn the row group. Each unit of such a plan is one chunk, read from its first byte. A rejected row
+     * group hands over its filter columns alone, and their pages can eliminate it from a later read. The fetch reports
+     * its time without this pass.
      */
     private void learnFrom(RowGroupSurvivor survivor, FetchPlan plan, List<PlacedUnit> placed) {
         if (!plan.unmasked() || !learner.learns(survivor.index())) {

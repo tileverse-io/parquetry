@@ -53,6 +53,7 @@ import io.tileverse.parquetry.data.ReadOptions;
 import io.tileverse.parquetry.data.WriteOptions;
 import io.tileverse.parquetry.data.WriteOptions.EncodingPolicy;
 import io.tileverse.parquetry.data.WriteOptions.RowGroupSize;
+import io.tileverse.parquetry.filter.Pred;
 import io.tileverse.parquetry.filter.Predicate;
 import io.tileverse.parquetry.filter.Projection;
 import io.tileverse.parquetry.filter.RowRanges;
@@ -291,6 +292,122 @@ class RowGroupFetcherTest {
         }
     }
 
+    // No row has a = -1. The fetch never reads b, and gives its buffer back before the row group is closed.
+    @Test
+    void rejectedGroupReadsTheFilterOnly() throws IOException {
+        SegmentPool pool = SegmentPool.create();
+        RecordingLearner learner = new RecordingLearner(0);
+        try (RecordingByteRangeSource source =
+                new RecordingByteRangeSource(ByteRangeSource.ofFile(writePagedColumns()))) {
+            RowGroupSurvivor survivor = pagedSurvivor(source);
+            RowGroupFetcher fetcher = TestFetchers.testingFirst(
+                    source, pagedSchema(), pool, learner, scanFor(Pred.col(A).eq(-1L)), 1);
+            FetchPlan plan = fetcher.planFor(survivor, Optional.empty());
+            FetchBudget budget = FetchBudget.ofBytes(plan.spanBytes());
+            budget.tryReserve(plan.spanBytes());
+            source.reset();
+
+            RowGroupFetch fetch = fetcher.fetch(survivor, plan, new BudgetReservation(budget, plan.spanBytes()));
+
+            RejectedRowGroupReader rejection = fetch.rejection().orElseThrow();
+            assertThat(rejection.rowsProduced()).isEqualTo(PAGED_ROWS);
+            assertThat(rejection.pageCounts().decoded()).isEqualTo(PAGED_ROWS / PAGE_VALUES);
+            assertThat(fetch.columns()).isEmpty();
+            assertThat(readsChunkOf(source, survivor, A)).isTrue();
+            assertThat(readsChunkOf(source, survivor, B)).isFalse();
+            assertThat(learner.chunks()).extracting(WholeChunk::path).containsExactly(A);
+            assertThat(pool.stats().outstandingBorrows()).isZero();
+            assertThat(budget.available()).isEqualTo(budget.capacity());
+        } finally {
+            pool.close();
+        }
+    }
+
+    @Test
+    void passingRowReadsTheOtherColumns() throws IOException {
+        RecordingLearner learner = new RecordingLearner(0);
+        try (RecordingByteRangeSource source =
+                new RecordingByteRangeSource(ByteRangeSource.ofFile(writePagedColumns()))) {
+            RowGroupSurvivor survivor = pagedSurvivor(source);
+            MaskedScan scan = scanFor(Pred.col(B).eq(2L * (PAGED_ROWS - 1)));
+            RowGroupFetcher fetcher =
+                    TestFetchers.testingFirst(source, pagedSchema(), SegmentPool.getDefault(), learner, scan, 1);
+            FetchPlan plan = fetcher.planFor(survivor, Optional.empty());
+            source.reset();
+
+            try (RowGroupFetch fetch = fetcher.fetch(survivor, plan, BudgetReservation.NONE)) {
+                assertThat(fetch.rejection()).isEmpty();
+                assertThat(fetch.columns()).extracting(FetchedColumnChunk::path).containsExactly(A, B);
+            }
+
+            assertThat(source.sourceCalls()).isEqualTo(2);
+            assertThat(learner.chunks()).extracting(WholeChunk::path).containsExactlyInAnyOrder(A, B);
+        }
+    }
+
+    // The row with a = 299 is outside the page kept by the mask.
+    @Test
+    void maskNarrowsTheEarlyTest() throws IOException {
+        try (ByteRangeSource source = ByteRangeSource.ofFile(writePagedColumns())) {
+            RowGroupSurvivor survivor = pagedSurvivor(source);
+            MaskedScan scan = scanFor(Pred.col(A).eq(PAGED_ROWS - 1L));
+            RowGroupFetcher fetcher = TestFetchers.testingFirst(
+                    source, pagedSchema(), SegmentPool.getDefault(), PageIndexLearner.NONE, scan, 1);
+            FetchPlan plan = fetcher.planFor(survivor, Optional.of(firstPageOf(survivor)));
+
+            try (RowGroupFetch fetch = fetcher.fetch(survivor, plan, BudgetReservation.NONE)) {
+                assertThat(fetch.rejection().orElseThrow().rowsProduced()).isEqualTo(PAGE_VALUES);
+            }
+        }
+    }
+
+    @Test
+    void smallFetchReadsAtOnce() throws IOException {
+        try (ByteRangeSource source = ByteRangeSource.ofFile(writePagedColumns())) {
+            RowGroupSurvivor survivor = pagedSurvivor(source);
+            long bytesOfB = survivor.chunks().chunk(B).orElseThrow().totalCompressedSize();
+            MaskedScan scan = scanFor(Pred.col(A).eq(-1L));
+
+            RowGroupFetcher atTheLimit = TestFetchers.testingFirst(
+                    source, pagedSchema(), SegmentPool.getDefault(), PageIndexLearner.NONE, scan, bytesOfB);
+            RowGroupFetcher belowTheLimit = TestFetchers.testingFirst(
+                    source, pagedSchema(), SegmentPool.getDefault(), PageIndexLearner.NONE, scan, bytesOfB + 1);
+
+            assertThat(atTheLimit.planFor(survivor, Optional.empty()).testedFirst())
+                    .containsExactly(A);
+            assertThat(belowTheLimit.planFor(survivor, Optional.empty()).testedFirst())
+                    .isEmpty();
+        }
+    }
+
+    // The statistics of the row group already show each row matching.
+    @Test
+    void matchedGroupIsNotTested() throws IOException {
+        try (ByteRangeSource source = ByteRangeSource.ofFile(writePagedColumns())) {
+            RowGroupSurvivor matched =
+                    RowGroupSurvivor.matched(pagedSurvivor(source).chunks());
+            RowGroupFetcher fetcher = TestFetchers.testingFirst(
+                    source,
+                    pagedSchema(),
+                    SegmentPool.getDefault(),
+                    PageIndexLearner.NONE,
+                    scanFor(Pred.col(A).gtEq(0L)),
+                    1);
+
+            assertThat(fetcher.planFor(matched, Optional.empty()).testedFirst()).isEmpty();
+        }
+    }
+
+    private static MaskedScan scanFor(Predicate predicate) {
+        ParquetSchema schema = pagedSchema();
+        return new MaskedScan(ScanStages.of(predicate, Predicate.columns(predicate), schema), schema);
+    }
+
+    private static boolean readsChunkOf(RecordingByteRangeSource source, RowGroupSurvivor survivor, ColumnPath column) {
+        ChunkMeta meta = survivor.chunks().chunk(column).orElseThrow();
+        return source.readAnyByteIn(meta.chunkStart(), meta.chunkStart() + meta.totalCompressedSize());
+    }
+
     @Test
     void plainPagesLeaveThePrefixUnread() throws IOException {
         try (RecordingByteRangeSource source = new RecordingByteRangeSource(ByteRangeSource.ofFile(writeMixedFile()))) {
@@ -494,7 +611,9 @@ class RowGroupFetcherTest {
             long insideTheFifthPage = fifthPage.fileOffset() + 1;
             FetchUnit prefix = onDemandPrefix(B, insideTheFifthPage, insideTheFifthPage + 2);
             FetchUnit plainPageOfB = pageUnit(chunks, B, 8);
-            FetchPlan plan = new FetchPlan(List.of(fifthPage, prefix, sixthPage, plainPageOfB), false, Set.of());
+            Optional<RowMask> mask = Optional.of(pagesOf(survivor, 5, 9));
+            FetchPlan plan =
+                    new FetchPlan(List.of(fifthPage, prefix, sixthPage, plainPageOfB), mask, Set.of(), Set.of());
 
             try (RowGroupFetch fetch = fetcher.fetch(survivor, plan, BudgetReservation.NONE)) {
                 MemorySegment secondRun =
@@ -521,7 +640,8 @@ class RowGroupFetcherTest {
             FetchUnit pageOfC = pageUnit(chunks, C, 4);
             FetchUnit prefixOfB = onDemandPrefix(B, startOfB, startOfC);
             FetchUnit prefixOfC = onDemandPrefix(C, startOfC, metaOfC.dataPageOffset());
-            FetchPlan plan = new FetchPlan(List.of(prefixOfB, pageOfB, prefixOfC, pageOfC), false, Set.of());
+            Optional<RowMask> mask = Optional.of(pagesOf(survivor, 4, 5));
+            FetchPlan plan = new FetchPlan(List.of(prefixOfB, pageOfB, prefixOfC, pageOfC), mask, Set.of(), Set.of());
 
             try (RowGroupFetch fetch = fetcher.fetch(survivor, plan, BudgetReservation.NONE)) {
                 MemorySegment runOfB = columnOf(fetch, B).dataPageRuns().get(0).segment();

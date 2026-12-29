@@ -762,7 +762,7 @@ class PageNarrowedPlanTest {
                     kept.add(unit);
                 }
             }
-            return new FetchPlan(kept, true, Set.of());
+            return new FetchPlan(kept, Optional.empty(), Set.of(), Set.of());
         }
 
         /**

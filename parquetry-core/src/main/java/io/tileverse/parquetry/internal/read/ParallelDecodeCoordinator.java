@@ -243,9 +243,14 @@ public final class ParallelDecodeCoordinator implements AutoCloseable {
 
     /**
      * The reader of one fetched row group: the masked scan when the read evaluates the predicate in scan and the row
-     * group still needs it, the projected columns over the rows to read otherwise.
+     * group still needs it, the projected columns over the rows to read otherwise. A row group rejected by its fetch
+     * brings its own reader.
      */
     private RowGroupReader readerFor(RowGroupFetch fetch, Optional<RowMask> mask, int index) {
+        Optional<RejectedRowGroupReader> rejection = fetch.rejection();
+        if (rejection.isPresent()) {
+            return rejection.orElseThrow();
+        }
         if (maskedScan.isPresent() && Boolean.TRUE.equals(recordEvalRequired.get(index))) {
             return maskedScanReader(fetch, mask, index);
         }

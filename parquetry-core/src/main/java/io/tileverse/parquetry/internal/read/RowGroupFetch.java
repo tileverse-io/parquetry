@@ -16,6 +16,7 @@
 package io.tileverse.parquetry.internal.read;
 
 import java.util.List;
+import java.util.Optional;
 
 import io.tileverse.parquetry.io.SegmentPool.Pooled;
 
@@ -25,6 +26,9 @@ import lombok.NonNull;
  * The fetch buffer and column views for one row group. Owns the pooled segments borrowed for its ranges;
  * {@link #close()} returns them to the pool and releases the budget reservation. The {@link FetchedColumnChunk} views
  * it exposes share these segments and are valid only until close. Close is idempotent.
+ *
+ * <p>A row group rejected by the {@link EarlyRowTest} of its fetch has no columns, and the fetch closes it before
+ * handing it out.
  */
 public final class RowGroupFetch implements AutoCloseable {
 
@@ -32,6 +36,7 @@ public final class RowGroupFetch implements AutoCloseable {
     private final List<FetchedColumnChunk> columns;
     private final BudgetReservation reservation;
     private final long fetchNanos;
+    private final Optional<RejectedRowGroupReader> rejection;
     private boolean closed;
 
     RowGroupFetch(
@@ -39,10 +44,25 @@ public final class RowGroupFetch implements AutoCloseable {
             @NonNull List<FetchedColumnChunk> columns,
             @NonNull BudgetReservation reservation,
             long fetchNanos) {
+        this(buffers, columns, reservation, fetchNanos, Optional.empty());
+    }
+
+    RowGroupFetch(
+            @NonNull List<Pooled> buffers,
+            @NonNull List<FetchedColumnChunk> columns,
+            @NonNull BudgetReservation reservation,
+            long fetchNanos,
+            @NonNull Optional<RejectedRowGroupReader> rejection) {
         this.buffers = List.copyOf(buffers);
         this.columns = List.copyOf(columns);
         this.reservation = reservation;
         this.fetchNanos = fetchNanos;
+        this.rejection = rejection;
+    }
+
+    /** The reader standing for this row group when none of its rows passed the test of its fetch, empty otherwise. */
+    Optional<RejectedRowGroupReader> rejection() {
+        return rejection;
     }
 
     /** The projected column chunk views, in projected-leaf order. */
@@ -51,8 +71,8 @@ public final class RowGroupFetch implements AutoCloseable {
     }
 
     /**
-     * Nanoseconds the fetch spent reading and slicing this row group, or zero when the observer did not opt into
-     * timings. Final, published to the consumer through the prefetcher's future join.
+     * Nanoseconds the fetch spent reading, testing and slicing this row group, or zero when the observer did not opt
+     * into timings. Final, published to the consumer through the prefetcher's future join.
      */
     public long fetchNanos() {
         return fetchNanos;

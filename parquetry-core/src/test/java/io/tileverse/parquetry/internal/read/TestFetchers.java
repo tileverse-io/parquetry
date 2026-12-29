@@ -20,6 +20,7 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Optional;
 
 import io.tileverse.parquetry.io.ByteRangeSource;
 import io.tileverse.parquetry.io.SegmentPool;
@@ -73,7 +74,14 @@ public final class TestFetchers {
             Duration mandatoryBufferWait) {
         FetchBufferAllocator allocator = new FetchBufferAllocator(pool, budget, spillStore, mandatoryBufferWait);
         return new RowGroupFetcher(
-                source, fileSchema, projectedSchema, pool, allocator, accumulator, PageIndexLearner.NONE);
+                source,
+                fileSchema,
+                projectedSchema,
+                pool,
+                allocator,
+                accumulator,
+                PageIndexLearner.NONE,
+                Optional.empty());
     }
 
     /** A fetcher over the whole of {@code schema}, handing the row groups fetched whole to {@code learner}. */
@@ -82,7 +90,26 @@ public final class TestFetchers {
         FetchSpillStore spillStore = new FetchSpillStore(spillDir(), DiskBudget.ofBytes(AMPLE_DISK_BUDGET));
         FetchBudget budget = FetchBudget.ofBytes(AMPLE_FETCH_BUDGET);
         FetchBufferAllocator allocator = new FetchBufferAllocator(pool, budget, spillStore, Duration.ZERO);
-        return new RowGroupFetcher(source, schema, schema, pool, allocator, FetchAccumulator.NONE, learner);
+        return new RowGroupFetcher(
+                source, schema, schema, pool, allocator, FetchAccumulator.NONE, learner, Optional.empty());
+    }
+
+    /**
+     * A fetcher over the whole of {@code schema}, testing the rows of {@code scan} on the filter columns first when the
+     * other columns have {@code minBytesOfOtherColumns} or more.
+     */
+    static RowGroupFetcher testingFirst(
+            ByteRangeSource source,
+            ParquetSchema schema,
+            SegmentPool pool,
+            PageIndexLearner learner,
+            MaskedScan scan,
+            long minBytesOfOtherColumns) {
+        FetchSpillStore spillStore = new FetchSpillStore(spillDir(), DiskBudget.ofBytes(AMPLE_DISK_BUDGET));
+        FetchBudget budget = FetchBudget.ofBytes(AMPLE_FETCH_BUDGET);
+        FetchBufferAllocator allocator = new FetchBufferAllocator(pool, budget, spillStore, Duration.ZERO);
+        Optional<EarlyRowTest> test = EarlyRowTest.of(scan, schema, TestDecodeBuffers.ample(), minBytesOfOtherColumns);
+        return new RowGroupFetcher(source, schema, schema, pool, allocator, FetchAccumulator.NONE, learner, test);
     }
 
     private static Path spillDir() {

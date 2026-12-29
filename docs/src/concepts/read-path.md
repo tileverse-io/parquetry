@@ -329,6 +329,13 @@ What the pieces guarantee:
   ([batched reads](https://tileverse.io/storage/how-to/configure/#batched-reads)),
   and serves the cached ones from memory when the byte-range cache is on
   ([Memory](memory.md#the-caches)).
+- **A filtered read tests the rows of a row group before it reads its large
+  columns.** The fetch reads the filter columns first. When no row passes, it
+  leaves the other columns unread. When a row passes, it reads them in a second
+  batch call, and that costs one more round trip. The fetch reads all the columns
+  at once when the other columns have less than 32 MiB. A geometry test waits for
+  the decode when the filter has conditions on other columns, because the
+  geometry is usually the largest column of a row group.
 - **`RowGroupPrefetcher`** fetches upcoming row groups ahead of consumption on a
   per-read virtual-thread pool, bounded by a process-wide `FetchBudget` that caps
   the off-heap bytes held by column-chunk fetches. A prefetch is refused when the
