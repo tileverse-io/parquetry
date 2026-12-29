@@ -197,7 +197,7 @@ flowchart TD
   runs later, during the decode ([The masked scan](#6-the-masked-scan)).
 - **Bloom filters are read together.** BLOOM_FILTER runs after the other tiers
   have run on all the row groups. The filters of the row groups left are then
-  read in groups of up to 8 MiB, and not one request at a time, because each
+  read in groups of about 8 MiB, and not one request at a time, because each
   request to a remote store costs a round trip.
 - **COLUMN_INDEX is the lever for selective reads.** It narrows a row group to the
   pages whose min/max bounds overlap the predicate, producing `survivingRows` (a

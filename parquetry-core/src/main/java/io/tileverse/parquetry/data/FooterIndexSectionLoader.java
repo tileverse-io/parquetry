@@ -16,6 +16,7 @@
 package io.tileverse.parquetry.data;
 
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -89,11 +90,19 @@ final class FooterIndexSectionLoader implements IndexSectionLoader {
     public SplitBlockBloomFilter readBloom(long offset, int length) {
         if (length > 0) {
             MemorySegment bytes = sectionBytes(FetchPurpose.BLOOM_FILTER, offset, length);
-            return BloomFilterReader.decode(bytes.asByteBuffer());
+            return BloomFilterReader.decode(copyOf(bytes));
         }
         SplitBlockBloomFilter filter = BloomFilterReader.readWithoutLength(source, offset, bytesOutsideColumnChunks());
         accumulator.add(FetchPurpose.BLOOM_FILTER, filter.byteSize());
         return filter;
+    }
+
+    /**
+     * A copy of {@code section}. A decoded bloom filter is a view of its bytes and lives as long as the read. A view of
+     * the buffer of a batch would keep the other sections of the batch in memory.
+     */
+    private static ByteBuffer copyOf(MemorySegment section) {
+        return ByteBuffer.wrap(section.toArray(ValueLayout.JAVA_BYTE));
     }
 
     @Override
