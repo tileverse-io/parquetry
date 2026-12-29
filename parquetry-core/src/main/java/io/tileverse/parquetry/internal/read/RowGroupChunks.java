@@ -58,9 +58,9 @@ import lombok.NonNull;
  *
  * <p>Construction is cheap and side-effect free. Index sections load on first access through the injected
  * {@link IndexSectionLoader}. When a phase knows its whole set of sections up front, it calls
- * {@link #warmPageLocations} or {@link #warmPageIndexes} first to read them together; that leaves the memo below
- * unchanged, and every lookup still goes through it. A missing section, a non-primitive column, or a read failure all
- * degrade to {@link Optional#empty()}; the read still succeeds with that tier off for the column.
+ * {@link #warmPageLocations}, {@link #warmPageIndexes} or {@link #warmBloomFilters} first to read them together; that
+ * leaves the memo below unchanged, and every lookup still goes through it. A missing section, a non-primitive column,
+ * or a read failure all degrade to {@link Optional#empty()}; the read still succeeds with that tier off for the column.
  *
  * <p>This view is confined to the calling thread, together with the {@link IndexSectionLoader} behind it: one loader
  * serves every row-group view of a read and holds the bytes of its last batch in a mutable map. Index sections are
@@ -76,6 +76,9 @@ public final class RowGroupChunks {
 
     /** Passed to the loader when the footer records no bloom-filter length; the filter's header states its size. */
     private static final int LENGTH_FROM_FILTER_HEADER = -1;
+
+    /** The bytes of bloom filters read in one call for several row groups. */
+    private static final int BLOOM_READ_AHEAD_BYTES = 8 << 20;
 
     private final CompactFooter footer;
     private final int rowGroupIndex;
@@ -269,6 +272,48 @@ public final class RowGroupChunks {
             addOffsetIndexRange(path, ranges);
         }
         prefetchOrLeaveToTheLookups(ranges);
+    }
+
+    /**
+     * Reads the bloom filters of {@code paths} in one call for the first row groups of {@code rowGroups}, and returns
+     * the number of row groups covered. The call covers one row group, and the next ones while their filters fit in
+     * {@value #BLOOM_READ_AHEAD_BYTES} bytes together. A later {@link #bloom} of any of them decodes bytes already in
+     * hand. A filter without a length in the footer still loads on its own.
+     *
+     * @param rowGroups the views of one read, which share its loader; never empty
+     */
+    public static int warmBloomFilters(@NonNull List<RowGroupChunks> rowGroups, @NonNull Set<ColumnPath> paths) {
+        List<IndexSectionRange> ranges = new ArrayList<>();
+        long bytes = 0;
+        int covered = 0;
+        for (RowGroupChunks rowGroup : rowGroups) {
+            List<IndexSectionRange> filters = rowGroup.bloomFilterRanges(paths);
+            for (IndexSectionRange filter : filters) {
+                bytes += filter.length();
+            }
+            if (covered > 0 && bytes > BLOOM_READ_AHEAD_BYTES) {
+                break;
+            }
+            ranges.addAll(filters);
+            covered++;
+        }
+        rowGroups.getFirst().prefetchOrLeaveToTheLookups(ranges);
+        return covered;
+    }
+
+    private List<IndexSectionRange> bloomFilterRanges(Set<ColumnPath> paths) {
+        List<IndexSectionRange> ranges = new ArrayList<>(paths.size());
+        for (ColumnPath path : paths) {
+            if (!bloomMemo.containsKey(path)) {
+                chunk(path).ifPresent(chunk -> addBloomFilterRange(chunk, ranges));
+            }
+        }
+        return ranges;
+    }
+
+    private static void addBloomFilterRange(ChunkMeta chunk, List<IndexSectionRange> ranges) {
+        int length = chunk.bloomFilterLength().orElse(LENGTH_FROM_FILTER_HEADER);
+        addRange(ranges, FetchPurpose.BLOOM_FILTER, chunk.bloomFilterOffset(), length);
     }
 
     /**

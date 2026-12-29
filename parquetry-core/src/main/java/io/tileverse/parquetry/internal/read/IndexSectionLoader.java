@@ -44,8 +44,9 @@ public interface IndexSectionLoader {
 
     /**
      * Reads the bytes of every range in {@code sections} in one call and holds them, which lets a later
-     * {@link #readOffsetIndex} or {@link #readColumnIndex} of any of them decode without a read of its own. Bytes held
-     * from an earlier call are dropped: a phase consumes its own batch before the next phase asks for one.
+     * {@link #readOffsetIndex}, {@link #readColumnIndex} or {@link #readBloom} of any of them decode without a read of
+     * its own. Bytes held from an earlier call are dropped: a phase consumes its own batch before the next phase asks
+     * for one.
      *
      * <p>Holding nothing is a correct implementation, and is the default: every section still reads itself when asked.
      * An implementation is free to decline a batch on its own terms, and the one behind a file declines a batch of a

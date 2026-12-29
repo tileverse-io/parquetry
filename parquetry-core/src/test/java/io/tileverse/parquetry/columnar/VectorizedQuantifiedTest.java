@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 
@@ -53,6 +54,8 @@ class VectorizedQuantifiedTest {
     private static final ColumnPath LEAF = ColumnPath.of("addresses", "list", "element", "locality");
     private static final ColumnPath STAMPS = ColumnPath.of("stamps");
     private static final ColumnPath STAMP = ColumnPath.of("stamps", "list", "element");
+    private static final ColumnPath TAGS = ColumnPath.of("tags");
+    private static final ColumnPath TAG_KEY = ColumnPath.of("tags", "key_value", "key");
     private static final int INT96_BYTES = 12;
     private static final long JULIAN_DAY_OF_EPOCH = 2_440_588L;
 
@@ -86,6 +89,22 @@ class VectorizedQuantifiedTest {
         assertThat(matches.get(1)).isFalse();
         assertThat(matches.get(2)).isTrue();
         assertThat(matches.cardinality()).isEqualTo(2);
+    }
+
+    // A filter on the keys of a map decodes no value: the batch holds one side of the map.
+    @Test
+    void anyTestsKeysWithoutValues() {
+        ParquetRecordBatch batch = tagKeysBatch();
+        Predicate anyHighway =
+                new Predicate.Quantified(MatchAction.ANY, new Predicate.Eq(TAG_KEY, new Value.StringVal("highway")));
+        BitSet firstThreeRows = new BitSet();
+        firstThreeRows.set(0, 3);
+
+        BitSet matches = VectorizedPredicateEvaluator.eval(anyHighway, batch);
+        BitSet within = VectorizedPredicateEvaluator.evalWithin(anyHighway, batch, firstThreeRows);
+
+        assertThat(matches.stream()).containsExactly(0, 3);
+        assertThat(within.stream()).containsExactly(0);
     }
 
     /**
@@ -140,6 +159,44 @@ class VectorizedQuantifiedTest {
                 Map.of(ColumnPath.of("locality"), localityVec), Validity.allValid(totalElements), totalElements);
         ListVector addresses = new ListVector(offsets, element, Validity.allValid(rowCount), rowCount);
         return new DefaultParquetRecordBatch(addressesSchema(), Map.of(ADDRESSES, addresses), rowCount);
+    }
+
+    /** The keys of four maps: {@code {highway, lanes}}, an empty map, a null map and {@code {lanes, highway}}. */
+    private static ParquetRecordBatch tagKeysBatch() {
+        ParquetSchema keysOnly = tagsSchema().project(Set.of(TAG_KEY));
+        MemorySegment[] cells = {text("highway"), text("lanes"), text(""), text(""), text("lanes"), text("highway")};
+        BitSet present = new BitSet();
+        present.set(0, 2);
+        present.set(4, 6);
+        BinaryVector keys = BinaryVector.materialized(cells, Validity.of(present, cells.length));
+        Levels repLevels = Levels.of(new int[] {0, 1, 0, 0, 0, 1});
+        Levels defLevels = Levels.of(new int[] {2, 2, 1, 0, 2, 2});
+        LeafLevels levels = new LeafLevels(repLevels, defLevels, IntSequence.of(new int[] {0, 2, 3, 4, 6}));
+        BitSet mapPresent = new BitSet();
+        mapPresent.set(0, 2);
+        mapPresent.set(3);
+        LevelMapVector tags = LevelMapVector.of(
+                keysOnly, TAGS, Map.of(TAG_KEY, keys), Map.of(TAG_KEY, levels), Validity.of(mapPresent, 4), 4);
+        return new DefaultParquetRecordBatch(keysOnly, Map.of(TAGS, tags), 4);
+    }
+
+    private static MemorySegment text(String value) {
+        return MemorySegment.ofArray(value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** Schema: root -> tags MAP -> key_value (repeated) -> key STRING, value STRING. */
+    private static ParquetSchema tagsSchema() {
+        SchemaNode.Primitive key = new SchemaNode.Primitive(
+                "key", Repetition.REQUIRED, PrimitiveKind.BYTE_ARRAY, OptionalInt.empty(), Optional.empty(), -1);
+        SchemaNode.Primitive value = new SchemaNode.Primitive(
+                "value", Repetition.OPTIONAL, PrimitiveKind.BYTE_ARRAY, OptionalInt.empty(), Optional.empty(), -1);
+        SchemaNode.Group entry =
+                new SchemaNode.Group("key_value", Repetition.REPEATED, List.of(key, value), Optional.empty(), -1);
+        Optional<LogicalType> mapType = Optional.of(new LogicalType.MapType());
+        SchemaNode.Group tags = new SchemaNode.Group("tags", Repetition.OPTIONAL, List.of(entry), mapType, -1);
+        SchemaNode.Group root =
+                new SchemaNode.Group("schema", Repetition.REQUIRED, List.of(tags), Optional.empty(), -1);
+        return new ParquetSchema(root);
     }
 
     private static LocalDateTime[] stamps(LocalDateTime... values) {

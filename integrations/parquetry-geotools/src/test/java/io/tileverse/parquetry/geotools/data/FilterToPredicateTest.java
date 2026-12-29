@@ -460,6 +460,9 @@ class FilterToPredicateTest {
                         FF.greater(FF.property("stamp96"), FF.literal(LocalDateTime.of(2024, 6, 15, 12, 30)))),
                 Arguments.of("unparseable date text", FF.equals(FF.property("day"), FF.literal("yesterday"))),
                 Arguments.of("unparseable decimal text", FF.equals(FF.property("amount"), FF.literal("twelve"))),
+                Arguments.of("text equality ignoring case", FF.equal(FF.property("name"), FF.literal("AR"), false)),
+                Arguments.of(
+                        "text inequality ignoring case", FF.notEqual(FF.property("name"), FF.literal("AR"), false)),
                 Arguments.of("binary ordering", FF.less(FF.property("blob"), FF.literal(new byte[] {1}))),
                 Arguments.of("binary from a text literal", FF.equals(FF.property("blob"), FF.literal("010203"))));
     }
@@ -948,6 +951,90 @@ class FilterToPredicateTest {
     }
 
     private static ColumnPath lastPhysicalLocality;
+
+    private static final ColumnPath TAG_KEYS = ColumnPath.of("tags", "key_value", "key");
+    private static final ColumnPath TAG_VALUES = ColumnPath.of("tags", "key_value", "value");
+
+    private static Predicate anyTag(Predicate test) {
+        return new Predicate.Quantified(io.tileverse.parquetry.filter.MatchAction.ANY, test);
+    }
+
+    private static Predicate hasKey(String key) {
+        return anyTag(Pred.col(TAG_KEYS).eq(key));
+    }
+
+    private static Predicate hasKeyAndValue(String key, String value) {
+        return Pred.and(hasKey(key), anyTag(Pred.col(TAG_VALUES).eq(value)));
+    }
+
+    static Stream<Arguments> mapGetTranslations() {
+        return Stream.of(
+                Arguments.of("mapGet(tags, 'k1') = 'v1'", hasKeyAndValue("k1", "v1")),
+                Arguments.of(
+                        "mapGet(tags, 'k1') IN ('v1', 'v2')",
+                        Pred.or(hasKeyAndValue("k1", "v1"), hasKeyAndValue("k1", "v2"))),
+                Arguments.of("mapGet(tags, 'k1') IS NOT NULL", hasKey("k1")),
+                // A number equals several texts, and an ordered comparison may convert the text.
+                Arguments.of("mapGet(tags, 'k1') = 2", hasKey("k1")),
+                Arguments.of("mapGet(tags, 'k1') > 'v1'", hasKey("k1")),
+                Arguments.of("mapGet(tags, 'k1') BETWEEN 1 AND 2", hasKey("k1")),
+                // The rows without the key are accepted.
+                Arguments.of("mapGet(tags, 'k1') <> 'v1'", Predicate.ALWAYS_TRUE),
+                Arguments.of("mapGet(tags, 'k1') IS NULL", Predicate.ALWAYS_TRUE),
+                Arguments.of("NOT (mapGet(tags, 'k1') = 'v1')", Predicate.ALWAYS_TRUE),
+                // Neither a literal key nor a map.
+                Arguments.of("mapGet(tags, \"id\") = 'v1'", Predicate.ALWAYS_TRUE),
+                Arguments.of("mapGet(brand, 'name') = 'v1'", Predicate.ALWAYS_TRUE));
+    }
+
+    // The filter always stays as the residual: the predicate tests the keys and the values apart.
+    @ParameterizedTest
+    @MethodSource("mapGetTranslations")
+    void mapGetKeepsResidual(String ecql, Predicate expected, @TempDir Path dir) throws Exception {
+        FilterToPredicate t = nestedTranslator(dir);
+        Filter f = ECQL.toFilter(ecql);
+
+        FilterToPredicate.Result r = t.translate(f);
+
+        assertThat(r.predicate()).isEqualTo(expected);
+        assertThat(r.residual()).isEqualTo(f);
+    }
+
+    @Test
+    void mapGetIgnoringCaseTestsKey(@TempDir Path dir) throws Exception {
+        FilterToPredicate t = nestedTranslator(dir);
+        Expression mapGet = FF.function("mapGet", FF.property("tags"), FF.literal("k1"));
+        Filter f = FF.equal(mapGet, FF.literal("V1"), false);
+
+        FilterToPredicate.Result r = t.translate(f);
+
+        assertThat(r.predicate()).isEqualTo(hasKey("k1"));
+        assertThat(r.residual()).isEqualTo(f);
+    }
+
+    @Test
+    void nestedIgnoringCaseIsResidual(@TempDir Path dir) throws Exception {
+        FilterToPredicate t = nestedTranslator(dir);
+        Filter f = FF.equal(FF.property("addresses/locality"), FF.literal("nyc"), false);
+
+        FilterToPredicate.Result r = t.translate(f);
+
+        assertThat(r.predicate()).isEqualTo((Predicate) Predicate.ALWAYS_TRUE);
+        assertThat(r.residual()).isEqualTo(f);
+    }
+
+    // The rows without the key are null, and null equals null in GeoTools.
+    @Test
+    void mapGetEqualToNullIsResidual(@TempDir Path dir) throws Exception {
+        FilterToPredicate t = nestedTranslator(dir);
+        Expression mapGet = FF.function("mapGet", FF.property("tags"), FF.literal("k1"));
+        Filter f = FF.equals(mapGet, FF.literal(null));
+
+        FilterToPredicate.Result r = t.translate(f);
+
+        assertThat(r.predicate()).isEqualTo((Predicate) Predicate.ALWAYS_TRUE);
+        assertThat(r.residual()).isEqualTo(f);
+    }
 
     @Test
     void nestedEqualsTranslatesToAnyQuantifiedOnPhysicalLeaf(@TempDir Path dir) throws Exception {

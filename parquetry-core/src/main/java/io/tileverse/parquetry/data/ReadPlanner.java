@@ -269,7 +269,9 @@ final class ReadPlanner {
         List<FilterPipeline.RowGroupInputs> inputs =
                 filterInputs(rowGroupChunks, options, projectedLeaves, fileOffsets);
         Set<Tier> disabledTiers = disabledTiers(options);
-        ExplainPlan plan = FilterPipeline.evaluate(footer.fileSchema(), projection, predicate, inputs, disabledTiers);
+        FilterPipeline.BloomReadAhead bloomReadAhead = bloomReadAhead(rowGroupChunks);
+        ExplainPlan plan = FilterPipeline.evaluate(
+                footer.fileSchema(), projection, predicate, inputs, disabledTiers, bloomReadAhead);
         notifyPlanned(plan, options.queryObserver());
         return plan;
     }
@@ -420,6 +422,15 @@ final class ReadPlanner {
      */
     private BloomFilterLookup bloomLookup(RowGroupChunks chunks) {
         return chunks::bloom;
+    }
+
+    /** Reads the bloom filters of the row groups left to the bloom-filter tier, several row groups per call. */
+    private static FilterPipeline.BloomReadAhead bloomReadAhead(List<RowGroupChunks> rowGroupChunks) {
+        return (rowGroups, columns) -> {
+            List<RowGroupChunks> views =
+                    rowGroups.stream().map(rowGroupChunks::get).toList();
+            return RowGroupChunks.warmBloomFilters(views, columns);
+        };
     }
 
     /** The tiers turned off by {@code options}. The pipeline reports them as not applied on each row group. */

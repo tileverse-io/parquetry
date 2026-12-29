@@ -16,6 +16,7 @@
 package io.tileverse.parquetry.data;
 
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -51,8 +52,8 @@ import io.tileverse.parquetry.observe.FetchPurpose;
  * refused before a buffer of the declared length is allocated.
  *
  * <p>{@link #prefetch} reads a whole phase's sections in one call and holds their bytes until each is decoded. A batch
- * spanning both kinds of index section keeps its byte tallies split by kind and still counts one call, reporting what
- * the call cost under the first of those kinds.
+ * spanning several kinds of section keeps its byte tallies split by kind and still counts one call, reporting what the
+ * call cost under the first of those kinds.
  *
  * <p>Confined to the read's consumer thread, like the {@code RowGroupChunks} views that drive it.
  */
@@ -88,14 +89,20 @@ final class FooterIndexSectionLoader implements IndexSectionLoader {
     @Override
     public SplitBlockBloomFilter readBloom(long offset, int length) {
         if (length > 0) {
-            requireReadable(FetchPurpose.BLOOM_FILTER, offset, length);
-            SplitBlockBloomFilter filter = BloomFilterReader.read(source, offset, length);
-            accumulator.add(FetchPurpose.BLOOM_FILTER, length);
-            return filter;
+            MemorySegment bytes = sectionBytes(FetchPurpose.BLOOM_FILTER, offset, length);
+            return BloomFilterReader.decode(copyOf(bytes));
         }
         SplitBlockBloomFilter filter = BloomFilterReader.readWithoutLength(source, offset, bytesOutsideColumnChunks());
         accumulator.add(FetchPurpose.BLOOM_FILTER, filter.byteSize());
         return filter;
+    }
+
+    /**
+     * A copy of {@code section}. A decoded bloom filter is a view of its bytes and lives as long as the read. A view of
+     * the buffer of a batch would keep the other sections of the batch in memory.
+     */
+    private static ByteBuffer copyOf(MemorySegment section) {
+        return ByteBuffer.wrap(section.toArray(ValueLayout.JAVA_BYTE));
     }
 
     @Override
