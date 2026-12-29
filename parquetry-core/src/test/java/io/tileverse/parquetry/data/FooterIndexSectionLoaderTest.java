@@ -21,6 +21,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.foreign.MemorySegment;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -36,6 +37,7 @@ import io.tileverse.storage.RangeRequest;
 import io.tileverse.parquetry.format.BloomFilterHeader;
 import io.tileverse.parquetry.format.MalformedFileException;
 import io.tileverse.parquetry.format.ParquetFormat;
+import io.tileverse.parquetry.internal.filter.bloom.SplitBlockBloomFilter;
 import io.tileverse.parquetry.internal.read.IndexSectionRange;
 import io.tileverse.parquetry.io.ByteRangeSource;
 import io.tileverse.parquetry.observe.FetchAccumulator;
@@ -109,6 +111,26 @@ class FooterIndexSectionLoaderTest {
                 .isInstanceOf(MalformedFileException.class)
                 .hasMessageContaining("100 bytes outside its column chunks");
         assertThat(source.reads).isZero();
+    }
+
+    // A loaded filter that shared the buffer of its batch would keep the other sections in memory.
+    @Test
+    void bloomFilterLeavesItsBatch() {
+        byte[] emptyFilter = bloomHeaderDeclaringABitsetOf(32, 32);
+        int length = emptyFilter.length;
+        RecordingSource source = new RecordingSource(ByteBuffer.allocate(2 * length)
+                .put(emptyFilter)
+                .put(emptyFilter)
+                .array());
+        FooterIndexSectionLoader loader = new FooterIndexSectionLoader(source, FetchAccumulator.NONE, 0L);
+        loader.prefetch(List.of(bloomFilter(0L, length), bloomFilter(length, length)));
+
+        SplitBlockBloomFilter filter = loader.readBloom(0L, length);
+        source.fillLastBatchWithOnes();
+
+        long anyHash = 42L;
+        assertThat(source.batchReads).isEqualTo(1);
+        assertThat(filter.mightContain(anyHash)).isFalse();
     }
 
     // Sections summing beyond the bytes outside the column chunks are not fetched as one batch.
@@ -204,15 +226,34 @@ class FooterIndexSectionLoaderTest {
         return new IndexSectionRange(FetchPurpose.OFFSET_INDEX, offset, length);
     }
 
-    /** A source of zeros of a declared size, counting the reads and the batch reads asked of it. */
+    private static IndexSectionRange bloomFilter(long offset, int length) {
+        return new IndexSectionRange(FetchPurpose.BLOOM_FILTER, offset, length);
+    }
+
+    /** A source counting the reads and the batch reads asked of it, with given bytes or zeros of a declared size. */
     private static final class RecordingSource implements ByteRangeSource {
 
         private final long size;
+        private final MemorySegment content;
+        private List<RangeRequest> lastBatch = List.of();
         private int batchReads;
         private int reads;
 
         RecordingSource(long size) {
             this.size = size;
+            this.content = MemorySegment.NULL;
+        }
+
+        RecordingSource(byte[] content) {
+            this.size = content.length;
+            this.content = MemorySegment.ofArray(content);
+        }
+
+        void fillLastBatchWithOnes() {
+            for (RangeRequest request : lastBatch) {
+                ByteBuffer target = request.target();
+                MemorySegment.ofBuffer(target.duplicate().clear()).fill((byte) 0xFF);
+            }
         }
 
         @Override
@@ -223,12 +264,16 @@ class FooterIndexSectionLoaderTest {
         @Override
         public int read(long offset, MemorySegment dst) {
             reads++;
+            if (content.byteSize() > 0) {
+                dst.copyFrom(content.asSlice(offset, dst.byteSize()));
+            }
             return (int) dst.byteSize();
         }
 
         @Override
         public BatchReadResult readFully(List<RangeRequest> requests) {
             batchReads++;
+            lastBatch = requests;
             return ByteRangeSource.super.readFully(requests);
         }
 

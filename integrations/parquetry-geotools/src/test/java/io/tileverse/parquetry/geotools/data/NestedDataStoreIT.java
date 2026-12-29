@@ -41,6 +41,8 @@ import org.geotools.factory.CommonFactoryFinder;
 import org.geotools.filter.text.ecql.ECQL;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.locationtech.jts.geom.Geometry;
 
 import io.tileverse.parquetry.catalog.FilesetCatalog;
@@ -125,6 +127,70 @@ class NestedDataStoreIT {
 
         assertThat(allProperties).isEmpty();
         assertThat(onlyId).isEmpty();
+    }
+
+    // GeoTools evaluating the filter on each feature is the oracle.
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "mapGet(tags, 'highway') = 'motorway'",
+                "mapGet(tags, 'highway') IN ('motorway', 'primary')",
+                "mapGet(tags, 'highway') = 'motorway' OR \"id\" = 6",
+                "mapGet(tags, 'highway') <> 'motorway'",
+                "mapGet(tags, 'highway') IS NULL",
+                "mapGet(tags, 'highway') IS NOT NULL",
+                "NOT (mapGet(tags, 'highway') = 'motorway')",
+                "strEqualsIgnoreCase(mapGet(tags, 'highway'), 'MOTORWAY') = true",
+                "mapGet(tags, 'highway') LIKE 'm%'",
+                "mapGet(tags, 'lanes') = 2",
+                "mapGet(tags, 'lanes') > 2",
+                "mapGet(tags, 'lanes') BETWEEN 1 AND 2",
+                "mapGet(tags, 'missing') = 'motorway'"
+            })
+    void mapGetMatchesInMemory(String ecql, @TempDir Path dir) throws Exception {
+        Path file = dir.resolve("nested.parquet");
+        writeTaggedRows(file);
+        Filter filter = ECQL.toFilter(ecql);
+
+        Set<Integer> pushed = readMatchedIds(file, new Query("nested", filter));
+        Set<Integer> onlyId = readMatchedIds(file, new Query("nested", filter, new String[] {"id"}));
+
+        Set<Integer> inMemory = evaluateInMemory(file, filter);
+        assertThat(pushed).isEqualTo(inMemory);
+        assertThat(onlyId).isEqualTo(inMemory);
+    }
+
+    /** Rows with OSM tags: row 3 has the value under another key, row 7 has no entry, and row 8 has no map. */
+    private static void writeTaggedRows(Path target) throws SQLException {
+        String rows = String.join(
+                ", ",
+                "(1, ST_Point(1, 1), MAP {'highway': 'motorway', 'lanes': '2'})",
+                "(2, ST_Point(2, 2), MAP {'highway': 'primary', 'lanes': '02'})",
+                "(3, ST_Point(3, 3), MAP {'highway': 'residential', 'was:highway': 'motorway'})",
+                "(4, ST_Point(4, 4), MAP {'highway': 'Motorway', 'lanes': '4'})",
+                "(5, ST_Point(5, 5), MAP {'highway': NULL, 'lanes': 'two'})",
+                "(6, ST_Point(6, 6), MAP {'building': 'yes'})",
+                "(7, ST_Point(7, 7), MAP {})",
+                "(8, ST_Point(8, 8), NULL)");
+        try (Connection conn = DriverManager.getConnection("jdbc:duckdb:");
+                Statement stmt = conn.createStatement()) {
+            stmt.execute("INSTALL spatial");
+            stmt.execute("LOAD spatial");
+            stmt.execute("CREATE TABLE tagged (id INTEGER, geometry GEOMETRY, tags MAP(VARCHAR, VARCHAR))");
+            stmt.execute("INSERT INTO tagged VALUES " + rows);
+            stmt.execute("COPY tagged TO '" + NestedFixtures.sqlPath(target) + "' (FORMAT PARQUET)");
+        }
+    }
+
+    private Set<Integer> evaluateInMemory(Path file, Filter filter) throws Exception {
+        Set<Integer> accepted = new TreeSet<>();
+        for (SimpleFeature feature :
+                readMatchedFeatures(file, new Query("nested")).values()) {
+            if (filter.evaluate(feature)) {
+                accepted.add((Integer) feature.getAttribute("id"));
+            }
+        }
+        return accepted;
     }
 
     private Set<Integer> readMatchedIds(Path file, Query query) throws Exception {

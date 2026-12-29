@@ -125,7 +125,7 @@ public final class RecordLevelEvaluator {
         int universeSize = row.multiValueSize(leafColumn);
         int matches = matchingNullElements(leaf, universeSize - elements.size());
         for (Object element : elements) {
-            if (test(leaf, singletonAccessor(leafColumn, element))) {
+            if (testElement(leaf, leafColumn, element)) {
                 matches++;
             }
         }
@@ -136,15 +136,22 @@ public final class RecordLevelEvaluator {
         };
     }
 
-    /**
-     * The null elements matching {@code leaf}: all of them or none. A null element is tested in the three-valued logic
-     * of SQL: it matches {@code IS NULL}, it fails {@code IS NOT NULL}, and a comparison with it is unknown.
-     */
+    /** Whether {@code element}, a value of the repeated column {@code leafColumn}, satisfies {@code leaf}. */
+    public static boolean testElement(Predicate leaf, ColumnPath leafColumn, Object element) {
+        return test(leaf, singletonAccessor(leafColumn, element));
+    }
+
+    /** The null elements matching {@code leaf}: all of them or none. */
     private static int matchingNullElements(Predicate leaf, int nullElements) {
-        if (truthForNull(leaf) == Truth.TRUE) {
-            return nullElements;
-        }
-        return 0;
+        return matchesNullElement(leaf) ? nullElements : 0;
+    }
+
+    /**
+     * Whether a null element satisfies {@code leaf}, in the three-valued logic of SQL: it matches {@code IS NULL}, it
+     * fails {@code IS NOT NULL}, and a comparison with it is unknown.
+     */
+    public static boolean matchesNullElement(Predicate leaf) {
+        return truthForNull(leaf) == Truth.TRUE;
     }
 
     /** The truth of {@code leaf} for a null element. An unknown truth matches no element. */

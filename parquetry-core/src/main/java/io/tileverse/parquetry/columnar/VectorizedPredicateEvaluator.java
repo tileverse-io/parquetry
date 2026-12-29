@@ -25,9 +25,11 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.function.BiFunction;
+import java.util.function.IntPredicate;
 import java.util.function.IntToLongFunction;
 
 import io.tileverse.parquetry.filter.GeometryFilter;
+import io.tileverse.parquetry.filter.MatchAction;
 import io.tileverse.parquetry.filter.Predicate;
 import io.tileverse.parquetry.filter.RowPositionSet;
 import io.tileverse.parquetry.filter.Value;
@@ -39,7 +41,6 @@ import io.tileverse.parquetry.internal.filter.RecordLevelEvaluator;
 import io.tileverse.parquetry.internal.filter.TemporalValues;
 import io.tileverse.parquetry.internal.filter.ValueComparison;
 import io.tileverse.parquetry.internal.filter.spatial.WkbEnvelope;
-import io.tileverse.parquetry.record.ParquetRecord;
 import io.tileverse.parquetry.schema.ColumnPath;
 import io.tileverse.parquetry.schema.PrimitiveKind;
 import io.tileverse.parquetry.schema.SchemaNode;
@@ -120,26 +121,60 @@ public final class VectorizedPredicateEvaluator {
         return out;
     }
 
-    // A list/map leaf has no flat scalar vector to compare columnar-style; the existential/universal/exactly-one
-    // semantics only make sense over a row's element values. Materialize each row and reuse the record-level
-    // evaluator. Quantified is the multi-valued case, not the scalar hot path, hence a per-row fallback is acceptable.
     private static BitSet quantifiedMask(Predicate.Quantified quantified, ParquetRecordBatch batch, int rowCount) {
         return quantifiedMask(quantified, batch, rowCount, null);
     }
 
+    /**
+     * The rows with the elements asked for by {@code quantified}. The record-level evaluator tests a row over its
+     * materialized list or map. An {@code ANY} over a leaf in level form is tested over the entries of that leaf alone,
+     * which builds no list or map and needs no other leaf of it.
+     */
     private static BitSet quantifiedMask(
             Predicate.Quantified quantified, ParquetRecordBatch batch, int rowCount, BitSet restriction) {
         Predicate.Quantified lowered = lowerTemporalLiterals(quantified, batch);
+        IntPredicate rowTest = anyEntryTest(lowered, batch)
+                .orElse(row -> RecordLevelEvaluator.test(lowered, RecordAccessors.of(batch.materialize(row))));
         BitSet matches = new BitSet(rowCount);
         int row = (restriction == null) ? 0 : restriction.nextSetBit(0);
         while (row >= 0 && row < rowCount) {
-            ParquetRecord rec = batch.materialize(row);
-            if (RecordLevelEvaluator.test(lowered, RecordAccessors.of(rec))) {
+            if (rowTest.test(row)) {
                 matches.set(row);
             }
             row = (restriction == null) ? row + 1 : restriction.nextSetBit(row + 1);
         }
         return matches;
+    }
+
+    /**
+     * The row test of an {@code ANY} over a leaf of a top-level list or map in level form, or empty for any other
+     * quantified condition. An entry without a value stands for a null element, a null list or an empty one alike. A
+     * condition matching null elements must tell them apart, and it has no such test.
+     */
+    private static Optional<IntPredicate> anyEntryTest(Predicate.Quantified quantified, ParquetRecordBatch batch) {
+        Predicate condition = quantified.leaf();
+        if (quantified.match() != MatchAction.ANY || RecordLevelEvaluator.matchesNullElement(condition)) {
+            return Optional.empty();
+        }
+        ColumnPath leaf = Predicate.columns(condition).iterator().next();
+        ColumnVector column = batch.columns().get(ColumnPath.of(leaf.part(0)));
+        if (!(column instanceof LevelSource source) || source.leaf(leaf) == null) {
+            return Optional.empty();
+        }
+        ColumnVector entries = source.leaf(leaf);
+        IntSequence rowStarts = source.levels(leaf).rowStarts();
+        return Optional.of(
+                row -> anyEntryMatches(condition, leaf, entries, rowStarts.get(row), rowStarts.get(row + 1)));
+    }
+
+    private static boolean anyEntryMatches(
+            Predicate condition, ColumnPath leaf, ColumnVector entries, int from, int to) {
+        for (int entry = from; entry < to; entry++) {
+            if (!entries.isNull(entry) && RecordLevelEvaluator.testElement(condition, leaf, entries.get(entry))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

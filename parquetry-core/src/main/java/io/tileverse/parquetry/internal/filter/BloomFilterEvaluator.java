@@ -21,10 +21,12 @@ import java.lang.foreign.MemorySegment;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.UUID;
 
 import io.tileverse.parquetry.filter.MatchAction;
@@ -84,6 +86,36 @@ final class BloomFilterEvaluator {
                 new PruningDecision.NotApplied(TIER, "row-position deletes not handled at BLOOM_FILTER tier");
             case Predicate.Quantified(MatchAction match, Predicate leaf) -> evaluateQuantified(match, leaf, blooms);
         };
+    }
+
+    /**
+     * The columns with a bloom filter consulted for {@code predicate}: those of its equalities and IN-lists, also under
+     * an {@code ANY} over a repeated leaf.
+     */
+    static Set<ColumnPath> probedColumns(Predicate predicate) {
+        Set<ColumnPath> columns = new LinkedHashSet<>();
+        addProbedColumns(predicate, columns);
+        return columns;
+    }
+
+    private static void addProbedColumns(Predicate predicate, Set<ColumnPath> columns) {
+        switch (predicate) {
+            case Predicate.Eq(ColumnPath column, Value _) -> columns.add(column);
+            case Predicate.In(ColumnPath column, List<Value> _) -> columns.add(column);
+            case Predicate.And(List<Predicate> children) -> addProbedColumns(children, columns);
+            case Predicate.Or(List<Predicate> children) -> addProbedColumns(children, columns);
+            case Predicate.Quantified(MatchAction match, Predicate leaf)
+            when match == MatchAction.ANY -> addProbedColumns(leaf, columns);
+            default -> {
+                // no other condition is answered by set membership
+            }
+        }
+    }
+
+    private static void addProbedColumns(List<Predicate> children, Set<ColumnPath> columns) {
+        for (Predicate child : children) {
+            addProbedColumns(child, columns);
+        }
     }
 
     /**
